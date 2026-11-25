@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +12,8 @@ import {
   currentLangPathDir,
   setLangPathForTests,
   setRecognizerForTests,
+  setOcrTimeoutForTests,
+  OCR_TIMEOUT_MS,
   langPathCandidates,
   localeToOcrLang,
   isSupportedOcrLang,
@@ -34,6 +37,7 @@ beforeEach(() => {
 afterEach(() => {
   setLangPathForTests(undefined) // restore normal resolution
   setRecognizerForTests(null) // restore the real (lazy-required) engine
+  setOcrTimeoutForTests(undefined)
 })
 
 describe('OCR language registry', () => {
@@ -131,7 +135,7 @@ describe('ocrImage language handling', () => {
     expect(recognizeMock).not.toHaveBeenCalled()
   })
 
-  it('passes langPath + gzip:false when the pack is found on disk', async () => {
+  it('reads a found pack through the read-only cache path, not just langPath', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'ocr-'))
     await writeFile(join(dir, 'deu.traineddata'), 'x')
     setLangPathForTests(dir)
@@ -140,7 +144,16 @@ describe('ocrImage language handling', () => {
     expect(text).toBe('hello\nworld')
     const [, lang, options] = recognizeMock.mock.calls[0]
     expect(lang).toBe('deu')
-    expect(options).toMatchObject({ langPath: dir, gzip: false })
+    // Regression (packaged-app crash "Only absolute URLs are supported"): under
+    // Electron tesseract.js fetch()es ANY langPath as a URL. Only its cache read
+    // is a plain fs read in every runtime, so the bundled dir MUST be the
+    // cachePath, read-only (never written to / deleted from, never the cwd).
+    expect(options).toMatchObject({
+      cachePath: dir,
+      cacheMethod: 'readOnly',
+      langPath: dir,
+      gzip: false
+    })
 
     await rm(dir, { recursive: true, force: true })
   })
@@ -154,6 +167,7 @@ describe('ocrImage language handling', () => {
     const [, lang, options] = recognizeMock.mock.calls[0]
     expect(lang).toBe('eng')
     expect(options).not.toHaveProperty('langPath')
+    expect(options).not.toHaveProperty('cachePath')
     expect(warn).toHaveBeenCalled()
 
     warn.mockRestore()
@@ -171,4 +185,93 @@ describe('ocrImage language handling', () => {
 
     await rm(dir, { recursive: true, force: true })
   })
+})
+
+describe('OCR always settles (no hang, no uncaughtException)', () => {
+  it('rejects with a timeout when the engine never answers, and aborts it', async () => {
+    let signal: AbortSignal | undefined
+    setRecognizerForTests((_img, _lang, _opts, s) => {
+      signal = s
+      return new Promise(() => {}) // a wedged engine
+    })
+    setOcrTimeoutForTests(50)
+    setLangPathForTests(null)
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    await expect(ocrImage(buf)).rejects.toThrow(/OCR timed out/)
+    expect(signal?.aborted).toBe(true)
+    vi.mocked(console.warn).mockRestore()
+  })
+
+  it('default timeout is bounded', () => {
+    expect(OCR_TIMEOUT_MS).toBeGreaterThan(0)
+    expect(OCR_TIMEOUT_MS).toBeLessThanOrEqual(120_000)
+  })
+
+  it('propagates an engine rejection unchanged', async () => {
+    recognizeMock.mockRejectedValue(new Error('tesseract exploded'))
+    setLangPathForTests(null)
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await expect(ocrImage(buf)).rejects.toThrow('tesseract exploded')
+    vi.mocked(console.warn).mockRestore()
+  })
+})
+
+// The REAL engine (tesseract.js worker + wasm), not the fake. A pack that fails
+// to load drives tesseract.js down the same path the packaged app hit: the
+// worker reports a failure, Tesseract.recognize() never settles, and the error
+// is re-thrown inside the worker message listener as an uncaughtException.
+// ocr.ts must turn that into a prompt rejection with nothing escaping.
+describe('real tesseract.js engine', () => {
+  it('a pack that fails to load REJECTS promptly — no hang, no uncaughtException, file untouched', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ocr-bad-'))
+    const bad = join(dir, 'eng.traineddata')
+    await writeFile(bad, 'not a real traineddata file')
+    setLangPathForTests(dir)
+    setRecognizerForTests(null)
+    setOcrTimeoutForTests(15_000)
+    const cwdHadEng = existsSync(join(process.cwd(), 'eng.traineddata'))
+    const escaped: unknown[] = []
+    const onEscape = (e: unknown): void => {
+      escaped.push(e)
+    }
+    process.on('uncaughtException', onEscape)
+    try {
+      const t0 = Date.now()
+      await expect(ocrImage(buf)).rejects.toThrow(/OCR engine error/)
+      // Settled by the engine error, not by the timeout.
+      expect(Date.now() - t0).toBeLessThan(15_000)
+      // Give a stray re-throw from the worker message listener a chance to land.
+      await new Promise((r) => setTimeout(r, 200))
+      expect(escaped).toEqual([])
+      // readOnly: tesseract.js deletes "bad cache" on init failure otherwise —
+      // that would be the bundled pack in resources/tessdata.
+      expect(existsSync(bad)).toBe(true)
+      // Nothing is written into the process cwd.
+      expect(existsSync(join(process.cwd(), 'eng.traineddata'))).toBe(cwdHadEng)
+    } finally {
+      process.off('uncaughtException', onEscape)
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  // End-to-end OCR of a rendered image. The packs are fetched by
+  // `npm run fetch:ocr-langs` and gitignored, so this only runs where they exist.
+  const repoTessdata = join(__dirname, '..', '..', 'tessdata')
+  it.skipIf(!existsSync(join(repoTessdata, 'eng.traineddata')))(
+    'reads text from a real PNG using the bundled pack',
+    async () => {
+      const Jimp = require('jimp') as any
+      const font = await Jimp.loadFont(Jimp.FONT_SANS_64_BLACK)
+      const img = new Jimp(900, 140, 0xffffffff)
+      img.print(font, 30, 30, 'HELLO SPLEN 42')
+      const png: Buffer = await img.getBufferAsync(Jimp.MIME_PNG)
+
+      setLangPathForTests(repoTessdata)
+      setRecognizerForTests(null)
+      const text = await ocrImage(png)
+      expect(text).toMatch(/HELLO/)
+      expect(text).toMatch(/42/)
+    }
+  )
 })
