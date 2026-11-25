@@ -1387,7 +1387,14 @@ function whatsappTimings(): {
  * so the Store/UWP app is found the same way `open_app WhatsApp` finds it.
  * Callers must have already passed checkAccessibility().
  */
+/** Test-only: replace the real WhatsApp launch with a fake (null restores it). */
+let whatsAppLauncherOverride: (() => Promise<void>) | null = null
+export function setWhatsAppLauncherForTests(launcher: (() => Promise<void>) | null): void {
+  whatsAppLauncherOverride = launcher
+}
+
 async function launchAndFocusWhatsApp(): Promise<void> {
+  if (whatsAppLauncherOverride) return whatsAppLauncherOverride()
   // Never launch/foreground the developer's real WhatsApp from a unit test.
   if (underUnitTest()) throw new Error('Refusing to launch the real WhatsApp under vitest — inject a fake driver.')
   const { launchMs } = whatsappTimings()

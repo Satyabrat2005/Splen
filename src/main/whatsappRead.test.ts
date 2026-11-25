@@ -81,7 +81,7 @@ vi.mock('./ocr', async (importOriginal) => {
   }
 })
 
-import { readWhatsAppChatList, readWhatsAppConversation } from './tools'
+import { readWhatsAppChatList, readWhatsAppConversation, setWhatsAppLauncherForTests } from './tools'
 import { WhatsAppReadError } from './whatsappLayout'
 import { defaultInboxDeps, summarizeInbox, type InboxDeps } from './inboxSummary'
 
@@ -124,9 +124,14 @@ beforeEach(async () => {
   env.windows = [{ name: 'WhatsApp', png: await blankWindowPng() }]
   env.ocrLines = async () => []
   env.launches = 0
+  // tools.ts refuses a real launch under vitest; count fake launches instead.
+  setWhatsAppLauncherForTests(async () => {
+    env.launches++
+  })
 })
 
 afterEach(() => {
+  setWhatsAppLauncherForTests(null)
   delete process.env.OPENUI_WA_LAUNCH_MS
   delete process.env.OPENUI_WA_SEARCH_MS
   delete process.env.OPENUI_WA_FILTER_MS
