@@ -19,7 +19,7 @@
 import { withOllamaLock } from '../ollamaLock'
 import { renderSplenPrompt, type SplenTurn } from './prompt'
 import { readSplenInstall, splenWeightsPath } from './install'
-import type { SplenBackend, SplenBackendFactory } from './engine'
+import { SplenTimeoutError, type SplenBackend, type SplenBackendFactory } from './engine'
 
 // The engine contract lives in engine.ts (no Electron) so the gate can load the
 // production backend under plain Node; re-exported for existing callers.
@@ -28,6 +28,7 @@ export {
   SPLEN_MAX_CONTEXT,
   SPLEN_REPLY_HEADROOM,
   SplenPromptTooLongError,
+  SplenTimeoutError,
   type SplenBackend,
   type SplenBackendFactory,
   type SplenGenerateRequest
@@ -103,6 +104,14 @@ export interface SplenChatRequest {
   numCtx: number
   onDelta: (delta: string) => void
   seed?: number
+  /** Cap on reply tokens. Unset, the reply may run to the end of the window. */
+  maxTokens?: number
+  /**
+   * Deadline for the generation itself, counted once this request holds the
+   * engine (time queued behind another generation is not charged to it).
+   * Past it the generation is aborted and the call rejects with SplenTimeoutError.
+   */
+  timeoutMs?: number
 }
 
 /**
@@ -114,15 +123,29 @@ export function generateSplen(req: SplenChatRequest): Promise<string> {
   const prompt = renderSplenPrompt(req.systemPrompt, req.turns)
   return withOllamaLock(async () => {
     clearIdleTimer()
+    const controller = new AbortController()
+    const timer =
+      req.timeoutMs !== undefined
+        ? setTimeout(() => controller.abort(new SplenTimeoutError(req.timeoutMs as number)), req.timeoutMs)
+        : null
     try {
       const engine = await loadBackend()
       return await engine.generate({
         prompt,
         contextSize: req.numCtx,
         seed: req.seed,
+        ...(req.maxTokens !== undefined ? { maxTokens: req.maxTokens } : {}),
+        signal: controller.signal,
         onText: req.onDelta
       })
+    } catch (err) {
+      // However the engine reports an abort, the caller sees the timeout.
+      if (controller.signal.aborted && controller.signal.reason instanceof SplenTimeoutError) {
+        throw controller.signal.reason
+      }
+      throw err
     } finally {
+      if (timer) clearTimeout(timer)
       scheduleUnload()
     }
   })

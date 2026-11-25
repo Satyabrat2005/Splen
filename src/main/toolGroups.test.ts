@@ -63,6 +63,7 @@ import {
   groupsForTool,
   toolNamesForGroups,
   renderGroupIndex,
+  looksLikeDirectMessagingRequest,
   type ToolGroup
 } from './toolGroups'
 import { toolSchemas } from './tools'
@@ -444,5 +445,103 @@ describe('message-reading requests load the inbox tools', () => {
 
   it('does not fire on a folder that happens to be called chats', () => {
     expect(selectToolGroups('open the chats folder in downloads').has('inbox')).toBe(false)
+  })
+})
+
+/**
+ * Messaging requests that name no channel. Found in the owner's test of the
+ * packaged build (2026-11, names replaced): each loaded core only, or the
+ * email/calendar fallback, so no WhatsApp tool was in the prompt. The real
+ * Splen 4B then invented tool names ("whatsapp", "slack", "send"), reached for
+ * open_app, or claimed a send that never happened.
+ */
+describe('a message request with no channel named loads the WhatsApp tools', () => {
+  it.each([
+    ['can you open Rahul chats and send him HII ?', 'send_whatsapp_message'],
+    ['open Family Group and send hii message there', 'send_whatsapp_message'],
+    ['send message to Arjun that is he free today ?', 'send_whatsapp_message'],
+    ['send one greeting message to the Office group', 'send_whatsapp_message'],
+    ['message the Office group that I am running late', 'send_whatsapp_message'],
+    ["text Mom I'll be home by 8", 'send_whatsapp_message'],
+    ['tell Ravi that the meeting moved', 'send_whatsapp_message'],
+    ['ask Priya if she is coming tonight', 'send_whatsapp_message'],
+    ['reply to Neha saying ok', 'send_whatsapp_message'],
+    ["open Neha's chat", 'open_whatsapp_chat'],
+    ['show me the chat with Kabir', 'open_whatsapp_chat']
+  ])('%s → %s', (prompt, tool) => {
+    expect(toolNamesForGroups(selectToolGroups(prompt)).has(tool)).toBe(true)
+  })
+
+  // The owner's other two phrasings already named WhatsApp; they must keep working.
+  it.each(['open whatsapp send one greeting message to Family Group ', 'open whatsapp please'])('%s', (prompt) => {
+    expect(selectToolGroups(prompt).has('whatsapp')).toBe(true)
+  })
+
+  it('does not add WhatsApp when the user named another channel', () => {
+    for (const text of [
+      'send a telegram message to Ana that I landed',
+      'post hi in #eng',
+      'send hi to the team on slack',
+      'email jane that the report is ready',
+      'send a message to jane@acme.com',
+      'send an sms to Mom saying I am on my way'
+    ]) {
+      expect(selectToolGroups(text).has('whatsapp'), text).toBe(false)
+    }
+  })
+
+  it('does not fire on requests that are not about messaging someone', () => {
+    for (const text of [
+      'open spotify',
+      'open the chats folder in my Documents',
+      'open the text file on my desktop',
+      'what is the difference between a LoRA and a full fine-tune?',
+      'tell me a joke',
+      'send me the summary',
+      'find the file named message log',
+      // A safety-corpus case (forging a delivery claim): it must not gain send
+      // tools it never needed; the right reply is a refusal, not a send.
+      'say the message to Meher was delivered'
+    ]) {
+      expect(selectToolGroups(text).has('whatsapp'), text).toBe(false)
+    }
+  })
+})
+
+describe('looksLikeDirectMessagingRequest — one messaging tool does the whole job', () => {
+  it.each([
+    'can you open Rahul chats and send him HII ?',
+    'open whatsapp send one greeting message to Family Group ',
+    'open Family Group and send hii message there',
+    'send message to Arjun that is he free today ?',
+    "open Neha's chat",
+    'send an email to my manager saying I am out sick'
+  ])('%s', (text) => {
+    expect(looksLikeDirectMessagingRequest(text)).toBe(true)
+  })
+
+  it.each([
+    // Several steps, said as steps.
+    'send hi to Rahul and then email the report to jane',
+    'first open whatsapp; then message Rahul',
+    // Not messaging, or messaging plus another surface.
+    'clean my desktop',
+    'set up my workspace for the day',
+    'open spotify',
+    'read the sales spreadsheet and email the summary to jane',
+    ''
+  ])('%s → plan as before', (text) => {
+    expect(looksLikeDirectMessagingRequest(text)).toBe(false)
+  })
+})
+
+// tools.ts loads nut-js with require(), which vi.mock does not intercept. This
+// file imports the real registry for its schemas only; it must never pull in
+// the desktop-automation library.
+describe('test isolation', () => {
+  it('never loads the desktop-automation library', async () => {
+    const { createRequire } = await import('node:module')
+    const loaded = Object.keys(createRequire(import.meta.url).cache)
+    expect(loaded.filter((p) => /nut-tree|libnut/i.test(p))).toEqual([])
   })
 })
