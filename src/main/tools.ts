@@ -6908,7 +6908,8 @@ export const toolSchemas: ToolSchema[] = [
       'Prefer this over browser_navigate when the user asks to OPEN something they think of as an app — ' +
       '"open my email", "open my calendar", "open Spotify" mean the app on this machine ' +
       '(e.g. appName "Mail" / "Outlook" / "Calendar"), not a web page. Reach for browser_navigate only ' +
-      'when the user names a website or URL, or asks for something that exists only on the web.',
+      'when the user names a website or URL, or asks for something that exists only on the web. ' +
+      'It only opens: to message someone or open their chat, use send_whatsapp_message / open_whatsapp_chat.',
     parameters: {
       type: 'object',
       properties: { appName: { type: 'string', description: 'The application name to open.' } },

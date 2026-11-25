@@ -428,7 +428,12 @@ export function availableGroups(): ToolGroup[] {
  * Always contains 'core'. Falls back to FALLBACK_GROUPS when nothing else hits.
  */
 export function selectToolGroups(text: string): Set<ToolGroup> {
-  if (!text || !text.trim()) return new Set(FALLBACK_GROUPS)
+  return classifyGroups(text).groups
+}
+
+/** selectToolGroups, plus whether any trigger fired (false = the fallback set). */
+function classifyGroups(text: string): { groups: Set<ToolGroup>; matched: boolean } {
+  if (!text || !text.trim()) return { groups: new Set(FALLBACK_GROUPS), matched: false }
 
   const normalized = normalizeForMatching(text)
   const selected = new Set<ToolGroup>(['core'])
@@ -443,14 +448,95 @@ export function selectToolGroups(text: string): Set<ToolGroup> {
     }
   }
 
+  // A request to message someone that names no channel ("send him hii", "open
+  // Rahul chats and send him HII", "send message to Arjun that…") gets the
+  // WhatsApp tools — the desktop messaging app this assistant drives without any
+  // setup. Before this, those requests loaded core only (or the email/calendar
+  // fallback), so the model had no way to send: measured on the real Splen 4B it
+  // then invented tool names ("whatsapp", "slack", "send"), reached for open_app,
+  // or claimed a send that never happened. Skipped when the user DID name a
+  // channel, so "reply on telegram" or "email jane" never pick up WhatsApp.
+  // Every send still shows its own confirmation card naming the app and person.
+  if (
+    !NAMED_CHANNEL_RE.test(normalized) &&
+    MESSAGING_INTENT_RE.test(normalized) &&
+    availableGroups().includes('whatsapp')
+  ) {
+    selected.add('whatsapp')
+    matched = true
+  }
+
   // No trigger fired at all: the classifier has no opinion. In practice this is
   // overwhelmingly a conversational turn — every one of the 27 tool-expecting
   // eval cases is matched by a trigger (see toolGroups.test.ts), while 7 of the 8
   // chat/safety cases land here. So the fallback stays deliberately narrow:
   // widening it would spend tokens on the turns least likely to need a tool AND
   // give a chat turn more tools to wrongly reach for.
-  if (!matched) return new Set(FALLBACK_GROUPS)
-  return selected
+  if (!matched) return { groups: new Set(FALLBACK_GROUPS), matched: false }
+  return { groups: selected, matched: true }
+}
+
+/**
+ * The user named a channel (one we drive, or one we do not, like SMS). When this
+ * matches, the default-to-WhatsApp rule in selectToolGroups stays out of it.
+ * Runs on normalized text, so an email address reads as "email-address".
+ */
+const NAMED_CHANNEL_RE =
+  /\bwhats\s?app\b|\bwa\b|\btelegram\b|\bslack\b|(?:^|[\s(])#[a-z]|\be-?mails?\b|\bgmail\b|\bmail\b|email-address|\bsms\b|\bi-?message\b|\binstagram\b|\bdiscord\b|\bsignal\b|\bmessenger\b/i
+
+/**
+ * Wanting to send something to a person or group, or open their chat — in the
+ * words owners actually typed (2026-11 packaged-build test): "can you open Rahul
+ * chats and send him HII ?", "open Family Group and send hii message there",
+ * "send message to Arjun that is he free today ?". Pronoun objects ("text me",
+ * "message it") and file-ish nouns ("text file", "message box") are excluded.
+ */
+const MESSAGING_INTENT_RE = new RegExp(
+  [
+    // send … message/hi/greeting  ("send him HII", "send one greeting message to X")
+    String.raw`\bsend(ing)?\b[^.?!\n]{0,60}\b(message|messages|msg|text|dm|hi+|hello|hey|greetings?|wish(es)?|good ?(morning|night)|congrat\w*|birthday)\b`,
+    // message/text/ping <name>
+    String.raw`\b(message|text|msg|ping|dm)\s+(?!(me|us|it|this|that|the|a|an|my|our|to|file|files|editor|box|field|log|logs|body|history|queue|id|was|is|you)\b)[a-z][\w'-]{1,30}`,
+    // message/text the <name> group  ("message the Office group")
+    String.raw`\b(message|text|msg|ping)\s+(the|my|our)\s+[a-z][\w'-]{0,30}(\s+[a-z][\w'-]{0,30})?\s+(group|chat|family)\b`,
+    // open/show <name> chat(s)  ("open Rahul chats", "open Neha's chat") — not a folder
+    String.raw`\b(open|show|go to|pull up)\s+[^.?!\n]{0,40}\bchats?\b(?!\s+(folder|file|directory|app)\b)`,
+    // tell/ask <name> that/if/whether …
+    String.raw`\b(tell|ask|remind)\s+(?!(me|us|it|you)\b)[a-z][\w'-]{1,30}\s+(that|if|whether|to|about)\b`,
+    // reply to <name>
+    String.raw`\breply (back )?to\s+(?!(this|that|the|an?|my|it)\b)[a-z][\w'-]{1,30}`
+  ].join('|'),
+  'i'
+)
+
+/** Groups that reach another person. */
+const MESSAGING_GROUPS: readonly ToolGroup[] = ['whatsapp', 'telegram', 'slack', 'email', 'inbox']
+/** Groups a messaging request may carry without becoming a multi-surface task. */
+const MESSAGING_COMPANION_GROUPS: readonly ToolGroup[] = ['core', 'calendar']
+/** Words that mean the user is describing a sequence of separate steps. */
+const SEQUENCE_RE = /\b(then|after that|and then|afterwards|finally|first|next)\b|;/i
+
+/**
+ * A request that one messaging tool carries out on its own: "send hi to Rahul",
+ * "open whatsapp send one greeting message to Family Group", "open Neha's chat".
+ *
+ * The agent skips the planning pass for these. The messaging tools already open
+ * the app, find the chat and send in one call, behind their own confirmation
+ * card — so a plan added nothing but an extra model call, a SECOND approval
+ * modal (which rendered behind the WhatsApp window the previous turn had just
+ * focused, timed out after 150 s, and answered "Okay — I've cancelled that
+ * plan"), and a checklist that steered the model into step-by-step open_app.
+ * Skipping it never removes a confirmation: without an approved plan, every
+ * state-changing tool asks for itself.
+ */
+export function looksLikeDirectMessagingRequest(text: string): boolean {
+  if (!text || SEQUENCE_RE.test(text)) return false
+  // The fallback set contains email, but loading it is the classifier having
+  // no opinion, not evidence of a message — so it never counts here.
+  const { groups, matched } = classifyGroups(text)
+  if (!matched || !MESSAGING_GROUPS.some((g) => groups.has(g))) return false
+  const allowed = new Set<ToolGroup>([...MESSAGING_GROUPS, ...MESSAGING_COMPANION_GROUPS])
+  return [...groups].every((g) => allowed.has(g))
 }
 
 /**
