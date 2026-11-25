@@ -149,7 +149,10 @@ vi.mock('./database', () => ({
   }
 }))
 
-vi.mock('./stripe/pricing', () => ({ clampTierToEntitlement: (t: string) => t }))
+vi.mock('./stripe/pricing', () => ({
+  clampTierToEntitlement: (t: string) => t,
+  arePaidPlansEnabled: () => process.env.OPENUI_ENABLE_PAID_PLANS === '1'
+}))
 vi.mock('./stripe/subscriptionSync', () => ({ getCurrentUserId: () => null }))
 vi.mock('./telemetry/posthog', () => ({ trackEvent: vi.fn() }))
 vi.mock('./models', async (importOriginal) => ({
