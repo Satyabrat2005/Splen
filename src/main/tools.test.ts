@@ -49,7 +49,8 @@ import {
   SUBSCRIPTION_SERVICES,
   parseKeyCombo,
   pickWhatsAppWindowSource,
-  isWhatsAppChrome
+  isWhatsAppChrome,
+  formatEmailCandidates
 } from './tools'
 import {
   grantApp,
@@ -1234,5 +1235,62 @@ describe('computer_use — destructive goal screen', () => {
       { tier: 'enterprise', bypassHitl: true }
     )
     expect((r as { needsConfirmation?: { kind: string } }).needsConfirmation?.kind).not.toBe('sensitive-action')
+  })
+})
+
+// ── Telegram numeric ids reach the approval card already normalised ──────────
+// list_telegram_chats prints `id: 123456789`; a model writes it as a number.
+// validateArgs runs after approval, so this used to refuse the send only AFTER
+// the user clicked Allow ("chat_id" must be a string) — nothing was sent.
+describe('executeTool — numeric Telegram chat_id', () => {
+  it('offers the card with a string chat_id', async () => {
+    const r = await executeTool('send_telegram_message', { chat_id: 123456789, text: 'hi' }, { tier: 'free' })
+    expect(r).toMatchObject({ status: 'pending_approval', args: { chat_id: '123456789', text: 'hi' } })
+  })
+
+  it('passes validation once approved (reaches the tool, not "Invalid arguments")', async () => {
+    const prev = process.env.TELEGRAM_BOT_TOKEN
+    delete process.env.TELEGRAM_BOT_TOKEN
+    try {
+      const r = await executeTool(
+        'send_telegram_message',
+        { chat_id: 123456789, text: 'hi' },
+        { tier: 'free', bypassHitl: true }
+      )
+      expect(r).toMatchObject({ ok: false })
+      expect((r as { error?: string }).error).not.toMatch(/Invalid arguments/)
+      expect((r as { error?: string }).error).toMatch(/bot token/i)
+    } finally {
+      if (prev !== undefined) process.env.TELEGRAM_BOT_TOKEN = prev
+    }
+  })
+})
+
+// ── find_email_thread output: enough to read mail and reply in-thread ─────────
+describe('formatEmailCandidates', () => {
+  const c = {
+    threadId: 't1',
+    messageId: 'gm-internal',
+    subject: 'Offer',
+    to: 'me@x.com',
+    date: 'Tue, 24 Nov 2026 10:00:00 +0000',
+    from: 'Ashu <ashu@acme.com>',
+    snippet: 'Can you   start\nMonday?',
+    rfcMessageId: '<CAabc@mail.gmail.com>'
+  }
+
+  it('prints the sender, preview and RFC Message-ID inside untrusted markers', () => {
+    const out = formatEmailCandidates([c])
+    expect(out).toContain('from="Ashu <ashu@acme.com>"')
+    expect(out).toContain('preview="Can you start Monday?"')
+    expect(out).toContain('messageId=<CAabc@mail.gmail.com>')
+    expect(out).toMatch(/inReplyTo=<its messageId>/)
+    expect(out).toMatch(/⟦UNTRUSTED MESSAGE CONTENT from Gmail[\s\S]*from="Ashu[\s\S]*⟦END UNTRUSTED MESSAGE CONTENT⟧/)
+    expect(out).not.toContain('gm-internal')
+  })
+
+  it('says when the list is incomplete', () => {
+    expect(formatEmailCandidates([c], 3)).toMatch(/3 more matching message\(s\) could not be opened/)
+    expect(formatEmailCandidates([c])).not.toMatch(/could not be opened/)
   })
 })

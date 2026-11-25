@@ -19,8 +19,18 @@ import { SECRET_SETTING_KEYS } from '../database/repositories/secretKeys'
  */
 export const AUTO_REPLY_KEY = 'whatsapp_autoreply'
 
+/**
+ * The Client ID of the user's own Google Cloud client (guided Gmail setup). Not
+ * a secret, so not in SECRET_SETTING_KEYS — but it is half of one person's
+ * connection: the secret beside it WAS wiped, which left the next account with
+ * the previous person's Client ID already filled in (a masked field). Pasting
+ * only their own secret then sent them to the previous person's Google project.
+ * Settings' own "remove" treats the two as a pair; so does this.
+ */
+export const GOOGLE_CLIENT_ID_KEY = 'google_oauth_client_id'
+
 /** Every settings key that holds one person's connection or preferences. */
-export const PERSONAL_SETTING_KEYS: readonly string[] = [...SECRET_SETTING_KEYS, AUTO_REPLY_KEY]
+export const PERSONAL_SETTING_KEYS: readonly string[] = [...SECRET_SETTING_KEYS, GOOGLE_CLIENT_ID_KEY, AUTO_REPLY_KEY]
 
 export function clearPersonalData(): void {
   for (const key of PERSONAL_SETTING_KEYS) {

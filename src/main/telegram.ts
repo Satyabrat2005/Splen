@@ -171,6 +171,50 @@ export function isValidChatId(id: string): boolean {
   return NUMERIC_CHAT_ID_RE.test(id) || USERNAME_CHAT_ID_RE.test(id)
 }
 
+/** Telegram ids that the schema declares as strings but that models write as JSON numbers. */
+const STRING_ID_ARGS: Readonly<Record<string, readonly string[]>> = {
+  send_telegram_message: ['chat_id'],
+  read_telegram_messages: ['chat_id'],
+  // "the Telegram chat 123456789 is Ashu" → {"handle": 123456789}
+  link_contact: ['handle']
+}
+
+/** Numeric args that models write as strings ("#123", "20"). */
+const NUMBER_ARGS: Readonly<Record<string, readonly string[]>> = {
+  send_telegram_message: ['reply_to_message_id'],
+  read_telegram_messages: ['limit']
+}
+
+/**
+ * Put Telegram tool arguments in the types the schemas declare.
+ *
+ * list_telegram_chats prints `id: 123456789`, so a model naturally writes
+ * {"chat_id": 123456789}. The tool itself copes, but executeTool's validateArgs
+ * runs only AFTER the approval card — the user clicked Allow, then the call was
+ * refused as `"chat_id" must be a string`, nothing was sent, and the model asked
+ * for a second approval. Only an integer becomes a string (a fractional or
+ * non-finite number is left alone to fail validation), and only a whole-number
+ * string becomes a number. Returns `args` unchanged when nothing applies.
+ */
+export function normalizeTelegramArgs(tool: string, args: Record<string, unknown>): Record<string, unknown> {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return args
+  const toString = STRING_ID_ARGS[tool] ?? []
+  const toNumber = NUMBER_ARGS[tool] ?? []
+  if (toString.length === 0 && toNumber.length === 0) return args
+  let out: Record<string, unknown> | null = null
+  for (const key of toString) {
+    const v = args[key]
+    if (typeof v === 'number' && Number.isSafeInteger(v)) (out ??= { ...args })[key] = String(v)
+  }
+  for (const key of toNumber) {
+    const v = args[key]
+    if (typeof v === 'string' && /^#?\d{1,15}$/.test(v.trim())) {
+      ;(out ??= { ...args })[key] = Number(v.trim().replace(/^#/, ''))
+    }
+  }
+  return out ?? args
+}
+
 /**
  * Build the API request path for a method. The token is validated by the caller
  * before this runs, but we assert the invariant here too so a bad token can

@@ -209,6 +209,11 @@ export const MAX_ITEM_LIMIT = 50
 /** Longest preview kept per item, so one long email can't dominate the payload. */
 export const MAX_PREVIEW_CHARS = 300
 
+/** Attached to every Telegram read: what the bot can and cannot see. */
+export const TELEGRAM_SCOPE_NOTE =
+  'This is only what was sent to the user\'s Telegram bot (or groups it is in) in roughly the last 24 h — ' +
+  'NOT their personal Telegram chats, which a bot cannot see. Never describe it as their whole Telegram inbox.'
+
 /** The preview for a WhatsApp chat that looks unread but was not opened. */
 export const WHATSAPP_UNREAD_PREVIEW = '(unread chat — contents not read)'
 
@@ -481,7 +486,14 @@ export function defaultInboxDeps(
           // Attribution runs against the chat id, because that is what a
           // Telegram contact link stores — the sender name is not in the index.
           senderKey: m.chatId
-        }))
+        })),
+        // What "Telegram" means here, said every time. The read is the BOT's
+        // queue, not the user's own Telegram account: with zero items and no
+        // detail, "Telegram: ok, nothing" read as "your Telegram is empty" while
+        // the user's personal chats — which a bot can never see — were full.
+        detail:
+          (res.messages.length === 0 ? 'Nobody has messaged your Telegram bot in roughly the last 24 h. ' : '') +
+          TELEGRAM_SCOPE_NOTE
       }
     },
 
@@ -543,7 +555,11 @@ export function defaultInboxDeps(
           at: c.date,
           senderKey: emailAddressOf(c.from)
         })),
-        detail: `Gmail query: ${query}`
+        detail:
+          `Gmail query: ${query}` +
+          (res.skipped
+            ? `. ${res.skipped} matching message(s) could not be opened — this is a partial view, not evidence they are empty.`
+            : '')
       }
     }
   }

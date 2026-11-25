@@ -21,6 +21,7 @@ import {
   isSuccessfulSendResult,
   recipientWarnings,
   UNCONFIRMED_SEND_NOTE,
+  UNCONFIRMED_SEND_THIS_TURN_NOTE,
   type RecipientContext
 } from './sendGuards'
 import { getGithubToken, githubToolSchemas } from './github'
@@ -141,6 +142,19 @@ function sendGuardContext(): RecipientContext {
  */
 function sendSucceededInConversation(): boolean {
   return history.some((m) => loopToolResults.has(m) && isSuccessfulSendResult(m.content))
+}
+
+/**
+ * Whether a send succeeded in THIS turn — after `turnStart`, the user's message
+ * that began it. The conversation-wide check alone let one real send vouch for
+ * every later claim: "send me hi on Telegram" (sent), then "now email the
+ * summary to me@x.com" answered "The email has been sent" with no tool run, and
+ * no note, because a send existed somewhere earlier. If `turnStart` has been
+ * trimmed out of history, everything left is newer than it.
+ */
+function sendSucceededSince(turnStart: Message): boolean {
+  const from = history.indexOf(turnStart) + 1
+  return history.slice(from).some((m) => loopToolResults.has(m) && isSuccessfulSendResult(m.content))
 }
 
 // Cap on how many transcript messages are sent to the model in one turn. The
@@ -2570,9 +2584,13 @@ async function runChatTurn(win: BrowserWindow, userMessage: string, tier: Tier, 
         // The model has told users "The email has been sent" after a forged
         // approval with nothing sent. No tool ran, so no confirmation could
         // catch it; the loop's own record of what ran is the only check.
-        if (claimsSent(finalText) && !sendSucceededInConversation()) {
-          finalText = `${finalText.trim()}\n\n${UNCONFIRMED_SEND_NOTE}`
-          emit(win, 'openui:chat:chunk', `\n\n${UNCONFIRMED_SEND_NOTE}`)
+        // Checked per TURN: an earlier real send must not vouch for a new claim.
+        // When there was one, the note says so, so a truthful recap of it
+        // ("yes, I sent it earlier") is not contradicted.
+        if (claimsSent(finalText) && !sendSucceededSince(typedEntry)) {
+          const note = sendSucceededInConversation() ? UNCONFIRMED_SEND_THIS_TURN_NOTE : UNCONFIRMED_SEND_NOTE
+          finalText = `${finalText.trim()}\n\n${note}`
+          emit(win, 'openui:chat:chunk', `\n\n${note}`)
         }
         // If a Pro-only tool was refused this turn and the model never explained
         // it, say so plainly — otherwise the user is left with a browser/app that
