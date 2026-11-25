@@ -219,6 +219,11 @@ describe('selectToolGroups — the expected tool is always in the loaded surface
     { prompt: 'brief me on my messages', expected: 'summarize_inbox' },
     { prompt: "what's waiting for me?", expected: 'summarize_inbox' },
     { prompt: 'kya naya aaya hai?', expected: 'summarize_inbox' },
+    // Live test of the packaged build: neither loaded summarize_inbox, so the
+    // model answered "your inbox appears to be empty" without reading anything.
+    { prompt: 'read recent activities and tell me', expected: 'summarize_inbox' },
+    { prompt: 'whatsapp is connected check that one', expected: 'summarize_inbox' },
+    { prompt: 'check my whatsapp', expected: 'summarize_inbox' },
     { prompt: "Emma's gmail is emma@northwind.io", expected: 'link_contact' },
     { prompt: "Leo's telegram is 48213377", expected: 'link_contact' },
     { prompt: 'list the people you know', expected: 'list_contacts' },

@@ -185,6 +185,45 @@ export function conversationLines(lines: OcrBox[]): string[] {
     .filter((t) => !CONVERSATION_CHROME.some((re) => re.test(t)))
 }
 
+/**
+ * Why a WhatsApp screen read produced nothing — as opposed to reading fine and
+ * finding nothing.
+ *
+ * The readers used to swallow every failure into an empty list, and the summary
+ * layer reported that empty list as `ok`. A live test of the packaged build
+ * (OCR crashing on every frame) came back as "your inbox appears to be empty".
+ * A read that did not happen must never be presented as a read that found
+ * nothing; this type is what lets the two be told apart.
+ */
+export type WhatsAppReadFailure =
+  /** macOS accessibility permission is missing, so nothing can be driven. */
+  | 'permission'
+  /** WhatsApp Desktop could not be launched, focused, or captured. */
+  | 'no_window'
+  /** The screen-text reader (OCR) threw. */
+  | 'ocr_failed'
+  /** The read did not finish inside its time budget. */
+  | 'timeout'
+  /** Captured, but the image could not be decoded / made sense of. */
+  | 'unreadable'
+
+export class WhatsAppReadError extends Error {
+  readonly reason: WhatsAppReadFailure
+  constructor(reason: WhatsAppReadFailure, message: string) {
+    super(message)
+    this.name = 'WhatsAppReadError'
+    this.reason = reason
+  }
+}
+
+/** Pass a WhatsAppReadError through; wrap anything else as `fallback`. */
+export function asWhatsAppReadError(err: unknown, fallback: WhatsAppReadFailure, context: string): WhatsAppReadError {
+  if (err instanceof WhatsAppReadError) return err
+  const raw = err instanceof Error ? err.message : String(err)
+  const msg = raw.replace(/\s+/g, ' ').trim().slice(0, 200)
+  return new WhatsAppReadError(fallback, msg ? `${context}: ${msg}` : context)
+}
+
 /** A listed name with WhatsApp's truncation removed, for searching. */
 export function searchableName(listed: string): string {
   return listed.replace(/(\.{2,}|…)\s*$/u, '').trim()
