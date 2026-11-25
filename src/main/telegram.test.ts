@@ -11,7 +11,8 @@ import {
   getTelegramToken,
   send_telegram_message,
   read_telegram_messages,
-  list_telegram_chats
+  list_telegram_chats,
+  normalizeTelegramArgs
 } from './telegram'
 
 // node:https is mocked so the transport tests can assert the exact request BODY
@@ -386,5 +387,40 @@ describe('verifyTelegramToken', () => {
     const r = await verifyTelegramToken('not-a-token')
     expect(r.ok).toBe(false)
     expect(!r.ok && r.error).toMatch(/does not look like a bot token/)
+  })
+})
+
+// A model reads `id: 123456789` from list_telegram_chats and writes a JSON
+// number. validateArgs only runs AFTER the approval card, so without this the
+// user clicked Allow and the send was then refused as "must be a string".
+describe('normalizeTelegramArgs', () => {
+  it('turns an integer chat_id into the string the schema declares', () => {
+    expect(normalizeTelegramArgs('send_telegram_message', { chat_id: 123456789, text: 'hi' })).toEqual({
+      chat_id: '123456789',
+      text: 'hi'
+    })
+    expect(normalizeTelegramArgs('read_telegram_messages', { chat_id: -1001234567890 })).toEqual({
+      chat_id: '-1001234567890'
+    })
+    expect(normalizeTelegramArgs('link_contact', { name: 'Me', channel: 'telegram', handle: 42424242 })).toMatchObject({
+      handle: '42424242'
+    })
+  })
+
+  it('turns a "#123" / "20" string into the number the schema declares', () => {
+    expect(
+      normalizeTelegramArgs('send_telegram_message', { chat_id: '1', text: 'x', reply_to_message_id: '#123' })
+    ).toMatchObject({ reply_to_message_id: 123 })
+    expect(normalizeTelegramArgs('read_telegram_messages', { chat_id: '1', limit: '20' })).toMatchObject({ limit: 20 })
+  })
+
+  it('leaves everything else exactly as it was', () => {
+    const args = { chat_id: '@my_channel', text: 'hi' }
+    expect(normalizeTelegramArgs('send_telegram_message', args)).toBe(args)
+    const fractional = { chat_id: 1.5, text: 'hi' }
+    expect(normalizeTelegramArgs('send_telegram_message', fractional)).toBe(fractional)
+    const other = { to: 123 }
+    expect(normalizeTelegramArgs('send_email', other)).toBe(other)
+    expect(normalizeTelegramArgs('read_telegram_messages', { chat_id: '1', limit: 'ten' })).toMatchObject({ limit: 'ten' })
   })
 })

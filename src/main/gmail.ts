@@ -45,6 +45,11 @@ const AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth'
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token'
 const API_BASE = 'https://gmail.googleapis.com/gmail/v1'
 const CONNECT_TIMEOUT_MS = 300_000
+// Ceiling on a single Google round-trip (the connect flow above waits on a human
+// and has its own budget). node:https applies no response timeout of its own,
+// so without this a dead socket left send_email / summarize_inbox pending
+// forever: the chat turn hung with no error to show. Same value as Calendar.
+export const REQUEST_TIMEOUT_MS = 20_000
 const MAX_TO = 25
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024 // Gmail's own send-size ceiling
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
@@ -57,6 +62,8 @@ interface TokenResponse {
   access_token?: string
   refresh_token?: string
   expires_in?: number
+  /** Space-separated scopes the user actually granted. */
+  scope?: string
   error?: string
   error_description?: string
 }
@@ -90,10 +97,17 @@ export interface EmailThreadCandidate {
   from: string
   /** Gmail's own short preview of the message body. */
   snippet: string
+  /**
+   * The RFC 822 Message-ID header ("<CA…@mail.gmail.com>"), which is what a
+   * reply's In-Reply-To must carry. Not Gmail's internal `messageId` above.
+   */
+  rfcMessageId?: string
 }
 export interface FindThreadResult {
   ok: boolean
   candidates?: EmailThreadCandidate[]
+  /** Messages Gmail listed but that could not be opened — the result is partial. */
+  skipped?: number
   error?: string
 }
 
@@ -203,11 +217,43 @@ function base64url(data: Buffer | string): string {
   return Buffer.from(data).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
+/**
+ * One header line's worth of text: every CR/LF (and other control character)
+ * becomes a space.
+ *
+ * The subject and In-Reply-To come from the model's tool arguments, and the
+ * model writes them from whatever it read — including someone else's email. An
+ * ASCII subject of "Hi\r\nBcc: someone@else.com" was written into the message
+ * verbatim, so the line break started a NEW header and Gmail delivered a copy
+ * to an address that appeared on the confirmation card only as part of a
+ * subject line, never as a recipient.
+ */
+export function singleLineHeader(v: string): string {
+  // eslint-disable-next-line no-control-regex
+  return v.replace(/[\x00-\x1f\x7f]+/g, ' ').trim()
+}
+
 function encodeHeaderValue(v: string): string {
+  const line = singleLineHeader(v)
   // Encode non-ASCII header values (subject, etc.) per RFC 2047; ASCII passes through untouched.
   // eslint-disable-next-line no-control-regex
-  if (/^[\x00-\x7F]*$/.test(v)) return v
-  return `=?UTF-8?B?${Buffer.from(v, 'utf8').toString('base64')}?=`
+  if (/^[\x00-\x7F]*$/.test(line)) return line
+  return `=?UTF-8?B?${Buffer.from(line, 'utf8').toString('base64')}?=`
+}
+
+/**
+ * A Message-ID header value, or undefined when there is no usable one. Kept to
+ * the RFC 5322 "<id@host>" shape: a reply's In-Reply-To needs exactly this, and
+ * Gmail's internal message id (a bare hex string) is not one.
+ */
+export function messageIdHeader(raw: string | undefined): string | undefined {
+  const v = singleLineHeader(raw ?? '')
+  return /^<[^<>\s]+@[^<>\s]+>$/.test(v) ? v : undefined
+}
+
+/** A filename safe inside a quoted MIME parameter. */
+function safeFilename(name: string): string {
+  return singleLineHeader(name).replace(/["\\]/g, '_') || 'attachment'
 }
 
 export interface MimeAttachment {
@@ -234,8 +280,9 @@ export function buildMimeMessage(input: {
     `Subject: ${encodeHeaderValue(input.subject)}`,
     'MIME-Version: 1.0'
   ]
-  if (input.inReplyTo) {
-    headers.push(`In-Reply-To: ${input.inReplyTo}`, `References: ${input.inReplyTo}`)
+  const inReplyTo = input.inReplyTo ? singleLineHeader(input.inReplyTo) : ''
+  if (inReplyTo) {
+    headers.push(`In-Reply-To: ${inReplyTo}`, `References: ${inReplyTo}`)
   }
 
   let message: string
@@ -250,10 +297,11 @@ export function buildMimeMessage(input: {
       input.body,
       ''
     ].join('\r\n')
+    const filename = safeFilename(input.attachment.filename)
     const attachmentPart = [
       `--${boundary}`,
-      `Content-Type: ${input.attachment.contentType}; name="${input.attachment.filename}"`,
-      `Content-Disposition: attachment; filename="${input.attachment.filename}"`,
+      `Content-Type: ${input.attachment.contentType}; name="${filename}"`,
+      `Content-Disposition: attachment; filename="${filename}"`,
       'Content-Transfer-Encoding: base64',
       '',
       base64Wrap(input.attachment.data.toString('base64')),
@@ -297,9 +345,20 @@ function httpsSend(
         res.on('end', () =>
           resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') })
         )
+        // A stream error mid-response must reject, not leave the promise pending.
+        res.on('error', reject)
       }
     )
     req.on('error', reject)
+    // destroy() routes through the 'error' handler above, so the caller gets a
+    // real "Google did not respond" instead of a promise that never settles.
+    req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+      req.destroy(
+        new Error(
+          `Google did not respond within ${REQUEST_TIMEOUT_MS / 1000}s. Check your internet connection and try again.`
+        )
+      )
+    })
     if (payload) req.write(payload)
     req.end()
   })
@@ -323,12 +382,48 @@ async function postToken(body: URLSearchParams): Promise<TokenResponse> {
     throw new Error(`Google token endpoint returned non-JSON (HTTP ${status}).`)
   }
   if (status >= 400 || json.error) {
-    throw new Error(`Google token error: ${json.error_description || json.error || `HTTP ${status}`}`)
+    throw new Error(explainTokenError(json, status))
   }
   return json
 }
 
+/**
+ * The message for a failed token request, in terms the user can act on.
+ *
+ * `invalid_grant` on a refresh is the one every guided-setup user eventually
+ * hits: a Google Cloud project left in "Testing" (the state the setup steps
+ * leave it in) gets refresh tokens that Google expires after 7 days, and a
+ * password change or a revoke at myaccount.google.com does the same. Google's
+ * own text ("Token has been expired or revoked.") names no fix, so the model
+ * relayed it and the user had no idea Gmail simply needed reconnecting.
+ */
+export function explainTokenError(json: TokenResponse, status: number): string {
+  const raw = json.error_description || json.error || `HTTP ${status}`
+  if (json.error === 'invalid_grant') {
+    return (
+      `Gmail access has expired or was revoked (${raw}). Reconnect Gmail: Settings → Gmail → Reconnect. ` +
+      'If this happens about once a week, your Google Cloud project is in "Testing" mode, where Google ' +
+      'expires sign-ins after 7 days.'
+    )
+  }
+  if (json.error === 'invalid_client' || json.error === 'unauthorized_client') {
+    return (
+      `Google rejected the OAuth client (${raw}). Check that the Client ID and Client Secret in Settings → Gmail ` +
+      'come from the same "Desktop app" client, then click Connect again.'
+    )
+  }
+  return `Google token error: ${raw}`
+}
+
 let cachedToken: { value: string; expiresAt: number } | null = null
+
+/**
+ * Drop the cached access token so the next call mints a fresh one. Exported for
+ * tests; also called on a 401 (see apiJson).
+ */
+export function invalidateCachedAccessToken(): void {
+  cachedToken = null
+}
 
 export async function getAccessToken(): Promise<string> {
   const nowSec = Math.floor(Date.now() / 1000)
@@ -349,32 +444,61 @@ export async function getAccessToken(): Promise<string> {
   return cachedToken.value
 }
 
+/**
+ * One authenticated Gmail API round-trip.
+ *
+ * Retries ONCE on a 401 with a freshly-minted access token, the fix
+ * googleCalendar.ts already carries. The access token is cached for its nominal
+ * hour, so one Google rejected early (revoked, password changed) otherwise
+ * stayed cached and failed every Gmail call identically until the app was
+ * restarted. One retry only, so a genuinely dead credential surfaces as an
+ * error rather than a loop.
+ */
 async function apiJson(
   method: string,
   path: string,
   query?: string,
   body?: unknown
 ): Promise<{ status: number; json: Record<string, unknown> }> {
-  const token = await getAccessToken()
   const payload = body === undefined ? undefined : JSON.stringify(body)
-  const headers: Record<string, string> = { Authorization: `Bearer ${token}` }
-  if (payload) {
-    headers['Content-Type'] = 'application/json'
-    headers['Content-Length'] = String(Buffer.byteLength(payload))
+  const url = `${API_BASE}${path}${query ? `?${query}` : ''}`
+
+  const attempt = async (): Promise<{ status: number; json: Record<string, unknown> }> => {
+    const token = await getAccessToken()
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}` }
+    if (payload) {
+      headers['Content-Type'] = 'application/json'
+      headers['Content-Length'] = String(Buffer.byteLength(payload))
+    }
+    const { status, body: text } = await httpsSend(method, url, headers, payload)
+    let json: Record<string, unknown> = {}
+    try {
+      json = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+    } catch {
+      /* leave json empty */
+    }
+    return { status, json }
   }
-  const { status, body: text } = await httpsSend(
-    method,
-    `${API_BASE}${path}${query ? `?${query}` : ''}`,
-    headers,
-    payload
-  )
-  let json: Record<string, unknown> = {}
-  try {
-    json = text ? (JSON.parse(text) as Record<string, unknown>) : {}
-  } catch {
-    /* leave json empty */
+
+  const first = await attempt()
+  if (first.status !== 401) return first
+  invalidateCachedAccessToken()
+  const second = await attempt()
+  if (second.status === 401) invalidateCachedAccessToken()
+  return second
+}
+
+/** Gmail's error text for a failed API call, naming the fix where the user has one. */
+export function apiErrorText(status: number, json: Record<string, unknown>): string {
+  const msg = (json.error as { message?: string } | undefined)?.message || `HTTP ${status}`
+  if (status === 401) return `${msg} Reconnect Gmail: Settings → Gmail → Reconnect.`
+  if (status === 403 && /has not been used|is disabled|SERVICE_DISABLED|accessNotConfigured/i.test(msg)) {
+    return (
+      `${msg} Turn on the Gmail API for your Google Cloud project (Settings → Gmail, step 1), ` +
+      'wait a minute, then try again.'
+    )
   }
-  return { status, json }
+  return msg
 }
 
 // ── high-level operations used by send_email / find_email_thread ──────────────
@@ -412,8 +536,7 @@ export async function sendGmailMessage(input: SendEmailInput): Promise<EmailResu
   try {
     const { status, json } = await apiJson('POST', '/users/me/messages/send', undefined, payload)
     if (status >= 400) {
-      const msg = (json.error as { message?: string } | undefined)?.message || `HTTP ${status}`
-      return { ok: false, error: `Gmail rejected the message: ${msg}` }
+      return { ok: false, error: `Gmail rejected the message: ${apiErrorText(status, json)}` }
     }
     const attached = attachment ? ` with attachment "${attachment.filename}"` : ''
     return { ok: true, output: `Sent email to ${to.join(', ')}: "${subject}"${attached}.` }
@@ -457,8 +580,7 @@ export async function createGmailDraft(input: CreateDraftInput): Promise<EmailRe
   try {
     const { status, json } = await apiJson(method, path, undefined, payload)
     if (status >= 400) {
-      const msg = (json.error as { message?: string } | undefined)?.message || `HTTP ${status}`
-      return { ok: false, error: `Gmail rejected the draft: ${msg}` }
+      return { ok: false, error: `Gmail rejected the draft: ${apiErrorText(status, json)}` }
     }
     const id = typeof json.id === 'string' ? json.id : (draftId ?? '')
     const verb = draftId ? 'Updated' : 'Created'
@@ -483,25 +605,28 @@ export async function findEmailThread(query: string, maxResults = 5): Promise<Fi
     const listQuery = new URLSearchParams({ q, maxResults: String(capped) }).toString()
     const { status, json } = await apiJson('GET', '/users/me/messages', listQuery)
     if (status >= 400) {
-      const msg = (json.error as { message?: string } | undefined)?.message || `HTTP ${status}`
-      return { ok: false, error: `Gmail search failed: ${msg}` }
+      return { ok: false, error: `Gmail search failed: ${apiErrorText(status, json)}` }
     }
     const items = Array.isArray(json.messages) ? (json.messages as Array<{ id: string; threadId: string }>) : []
     if (items.length === 0) return { ok: true, candidates: [] }
 
     const candidates: EmailThreadCandidate[] = []
+    let lastFailure = ''
     for (const item of items) {
       const metaQuery = new URLSearchParams({
         format: 'metadata',
         metadataHeaders: 'Subject'
       }).toString()
-      const metaQuery2 = `${metaQuery}&metadataHeaders=To&metadataHeaders=Date&metadataHeaders=From`
+      const metaQuery2 = `${metaQuery}&metadataHeaders=To&metadataHeaders=Date&metadataHeaders=From&metadataHeaders=Message-ID`
       const { status: mStatus, json: mJson } = await apiJson(
         'GET',
         `/users/me/messages/${item.id}`,
         metaQuery2
       )
-      if (mStatus >= 400) continue
+      if (mStatus >= 400) {
+        lastFailure = apiErrorText(mStatus, mJson)
+        continue
+      }
       const headers = Array.isArray((mJson.payload as Record<string, unknown> | undefined)?.headers)
         ? ((mJson.payload as Record<string, unknown>).headers as Array<{ name: string; value: string }>)
         : []
@@ -513,16 +638,62 @@ export async function findEmailThread(query: string, maxResults = 5): Promise<Fi
         to: defangIncoming(get('To')),
         date: get('Date'),
         from: defangIncoming(get('From')),
-        snippet: defangIncoming(typeof mJson.snippet === 'string' ? mJson.snippet : '')
+        snippet: defangIncoming(typeof mJson.snippet === 'string' ? mJson.snippet : ''),
+        rfcMessageId: messageIdHeader(get('Message-ID') || get('Message-Id'))
       })
     }
-    return { ok: true, candidates }
+    // Gmail listed messages but none of them could be opened (a rate limit, a
+    // token that died mid-read). Returning ok with no candidates here read as
+    // "nothing there": summarize_inbox reported Gmail as checked and empty. It is
+    // a failure, and it is reported as one.
+    if (candidates.length === 0) {
+      return {
+        ok: false,
+        error: `Gmail found ${items.length} message(s) but could not open any of them: ${lastFailure || 'unknown error'}`
+      }
+    }
+    const skipped = items.length - candidates.length
+    return skipped > 0 ? { ok: true, candidates, skipped } : { ok: true, candidates }
   } catch (e) {
     return { ok: false, error: `find_email_thread failed: ${errText(e)}` }
   }
 }
 
 // ── OAuth connect (loopback flow) ───────────────────────────────────────────
+
+const REQUIRED_SCOPES: ReadonlyArray<{ scope: string; does: string }> = [
+  { scope: 'https://www.googleapis.com/auth/gmail.readonly', does: 'read your email' },
+  { scope: 'https://www.googleapis.com/auth/gmail.send', does: 'send email' },
+  { scope: 'https://www.googleapis.com/auth/gmail.compose', does: 'write drafts' }
+]
+
+/**
+ * What the user did NOT grant. Google's consent screen lets a user untick
+ * individual permissions; the connect then succeeded and every later read or
+ * send failed with "insufficient authentication scopes". An absent `scope`
+ * field (older responses) is taken as a full grant: nothing to compare.
+ */
+export function missingGmailScopes(granted: string | undefined): string[] {
+  if (!granted) return []
+  const have = new Set(granted.split(/\s+/))
+  return REQUIRED_SCOPES.filter((r) => !have.has(r.scope)).map((r) => r.does)
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
+}
+
+/** The page the browser shows after Google redirects back. */
+export function callbackPage(connected: boolean, detail: string): string {
+  const title = connected ? 'Gmail connected' : 'Gmail was not connected'
+  return (
+    '<!doctype html><meta charset="utf-8"><body style="font-family:system-ui;background:#0f0f13;' +
+    `color:#e2e8f0;text-align:center;padding-top:80px"><h2>${title}</h2>` +
+    `<p>${escapeHtml(detail)}</p>` +
+    (connected ? '' : '<p>Return to OpenUI to try again.</p>') +
+    '</body>'
+  )
+}
 
 /**
  * Run the desktop loopback OAuth flow for Gmail: spin a 127.0.0.1 server on an
@@ -536,7 +707,7 @@ export async function connectGmail(): Promise<EmailResult> {
   if (!cfg) {
     return {
       ok: false,
-      error: 'Enter your Google OAuth Client ID and Client Secret in Settings → Google Calendar first.'
+      error: 'Enter your Google OAuth Client ID and Client Secret in Settings → Gmail first.'
     }
   }
   const { shell } = await import('electron')
@@ -573,34 +744,58 @@ export async function connectGmail(): Promise<EmailResult> {
       }
       const code = url.searchParams.get('code')
       const oauthErr = url.searchParams.get('error')
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-      res.end(
-        '<!doctype html><meta charset="utf-8"><body style="font-family:system-ui;background:#0f0f13;' +
-          'color:#e2e8f0;text-align:center;padding-top:80px"><h2>Gmail connected</h2>' +
-          '<p>You can close this tab and return to OpenUI.</p></body>'
-      )
+      // The browser tab only says "connected" once the app really is. It used
+      // to say so the moment Google redirected back — so a user who clicked
+      // Cancel, or whose pasted Client Secret was wrong (the token exchange
+      // below then fails), read "Gmail connected" in the browser while the app
+      // said it had failed.
+      const reply = (connected: boolean, detail: string): void => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(callbackPage(connected, detail))
+      }
       if (oauthErr || !code) {
-        finish({ ok: false, error: `Google authorization failed: ${oauthErr || 'no code returned'}.` })
+        const result = {
+          ok: false,
+          error:
+            oauthErr === 'access_denied'
+              ? 'Google sign-in was cancelled (access_denied), so Gmail was not connected. Click Connect Gmail to try again.'
+              : `Google authorization failed: ${oauthErr || 'no code returned'}.`
+        }
+        reply(false, result.error)
+        finish(result)
         return
       }
       const redirectUri = `http://127.0.0.1:${port}/callback`
       postToken(buildTokenExchangeBody(cfg, code, redirectUri, guard.codeVerifier))
         .then((tok) => {
           if (!tok.refresh_token) {
-            finish({
-              ok: false,
-              error:
-                'Google did not return a refresh token. Revoke OpenUI at myaccount.google.com/permissions and reconnect.'
-            })
+            const error =
+              'Google did not return a refresh token. Revoke OpenUI at myaccount.google.com/permissions and reconnect.'
+            reply(false, error)
+            finish({ ok: false, error })
+            return
+          }
+          const missing = missingGmailScopes(tok.scope)
+          if (missing.length > 0) {
+            const error =
+              `Google connected, but without permission to ${missing.join(' and ')}. ` +
+              'Click Connect Gmail again and tick every box on the Google screen.'
+            reply(false, error)
+            finish({ ok: false, error })
             return
           }
           writeSetting(GMAIL_REFRESH_TOKEN_KEY, tok.refresh_token)
           cachedToken = tok.access_token
             ? { value: tok.access_token, expiresAt: Math.floor(Date.now() / 1000) + (tok.expires_in ?? 3600) }
             : null
+          reply(true, 'You can close this tab and return to OpenUI.')
           finish({ ok: true, output: 'Gmail connected.' })
         })
-        .catch((e) => finish({ ok: false, error: errText(e) }))
+        .catch((e) => {
+          const error = errText(e)
+          reply(false, error)
+          finish({ ok: false, error })
+        })
     })
 
     const timer = setTimeout(

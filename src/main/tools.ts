@@ -89,7 +89,8 @@ import {
   isGmailConnected,
   sendGmailMessage,
   createGmailDraft,
-  findEmailThread as gmailFindThread
+  findEmailThread as gmailFindThread,
+  type EmailThreadCandidate
 } from './gmail'
 import { createHash } from 'node:crypto'
 import { callChatProxyText } from './edgeFunctions'
@@ -105,8 +106,9 @@ import {
 } from './visionAction'
 import { originOf, isOriginGranted, listGrantedOrigins } from './browser/consent'
 import { sanitizePageText, defangPageText } from './browser/sanitizer'
-import { defangIncoming } from './untrustedMessages'
+import { defangIncoming, wrapUntrustedMessages } from './untrustedMessages'
 import { missingRecipientError } from './sendGuards'
+import { normalizeTelegramArgs } from './telegram'
 
 // execFile (no shell) is used so arguments are passed as an argv array —
 // there is no shell to interpret quotes, pipes, $(...) or `;`.
@@ -3299,10 +3301,40 @@ async function find_email_thread(args: Record<string, unknown>): Promise<ToolRes
   if (candidates.length === 0) {
     return { ok: true, output: `No email threads found matching "${query}".` }
   }
-  const lines = candidates.map(
-    (c) => `threadId=${c.threadId} subject="${c.subject}" to="${c.to}" date="${c.date}"`
+  return { ok: true, output: formatEmailCandidates(candidates, result.skipped ?? 0) }
+}
+
+/**
+ * find_email_thread's output. Carries who each message is FROM and Gmail's
+ * preview of it: this tool is the only Gmail read in the `email` tool group, so
+ * "read my emails" / "any new emails?" answer from it. It used to print only
+ * subject, `to` (the user's own address, for anything they received) and date,
+ * so the model had no sender and no content and filled both in. The RFC
+ * Message-ID and the "Re:" hint are printed because a threaded reply needs both
+ * (send_email's inReplyTo and subject) and nothing else supplies them. Senders,
+ * subjects and previews were written by other people, so they sit inside the
+ * untrusted-content markers (which the send guards also read).
+ */
+export function formatEmailCandidates(candidates: EmailThreadCandidate[], skipped = 0): string {
+  const lines = candidates.map((c) => {
+    const parts = [
+      `threadId=${c.threadId}`,
+      `from="${c.from}"`,
+      `to="${c.to}"`,
+      `date="${c.date}"`,
+      `subject="${c.subject}"`
+    ]
+    if (c.rfcMessageId) parts.push(`messageId=${c.rfcMessageId}`)
+    parts.push(`preview="${c.snippet.replace(/\s+/g, ' ').trim()}"`)
+    return `- ${parts.join(' ')}`
+  })
+  const partial =
+    skipped > 0 ? `\n(${skipped} more matching message(s) could not be opened — this list is incomplete.)` : ''
+  return (
+    `Found ${candidates.length} message(s). To reply in-thread, pass its threadId, inReplyTo=<its messageId> ` +
+    `and subject "Re: <its subject>" to send_email.${partial}\n` +
+    wrapUntrustedMessages('Gmail', lines.join('\n'))
   )
-  return { ok: true, output: `Found ${candidates.length} thread(s):\n${lines.join('\n')}` }
 }
 
 /**
@@ -6695,7 +6727,8 @@ export const toolSchemas: ToolSchema[] = [
         },
         inReplyTo: {
           type: 'string',
-          description: 'The Message-Id being replied to, from find_email_thread, when following up.'
+          description:
+            'The messageId ("<…@…>") printed by find_email_thread for the message being replied to, when following up.'
         }
       },
       required: ['to', 'body']
@@ -6732,9 +6765,10 @@ export const toolSchemas: ToolSchema[] = [
     name: 'find_email_thread',
     description:
       'Search recent Gmail messages for a thread to follow up on, e.g. "find my email to the ' +
-      'recruiter at Acme" before sending a follow-up. Returns up to 5 candidate threads with their ' +
-      'threadId, subject, recipient, and date — pass the right threadId into send_email to reply into ' +
-      'that same conversation. Read-only; does not send anything.',
+      'recruiter at Acme" before sending a follow-up, or "is:unread" to see new mail. Returns up to 5 ' +
+      'messages with sender, recipient, date, subject, a short preview, threadId and messageId — to reply ' +
+      'into that conversation pass threadId, inReplyTo=messageId and subject "Re: <subject>" to send_email. ' +
+      'Read-only; does not send anything.',
     parameters: {
       type: 'object',
       properties: {
@@ -7708,6 +7742,12 @@ export async function executeTool(
         `Please let the user know they need to upgrade to use this feature.`
     }
   }
+
+  // A numeric Telegram chat_id ({"chat_id": 123456789}) is turned into the
+  // string the schema declares BEFORE the approval card: otherwise the user
+  // clicked Allow and only then validateArgs refused it ("must be a string"),
+  // so the send never happened and the model asked for a second approval.
+  args = normalizeTelegramArgs(name, args)
 
   // A send with no recipient is refused before it is offered for approval: the
   // model has emitted {"to": ""} for "email my manager", and a confirmation card

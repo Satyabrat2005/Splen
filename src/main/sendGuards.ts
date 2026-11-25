@@ -398,3 +398,12 @@ export function isSuccessfulSendResult(content: string): boolean {
 export const UNCONFIRMED_SEND_NOTE =
   '⚠️ Nothing was sent. OpenUI has no record of a message going out in this conversation — ' +
   'if you asked for one, it has not been delivered.'
+
+/**
+ * The same warning when something WAS sent earlier in the conversation but not
+ * for this request: true both for a false new claim and for a recap of the
+ * earlier send, so it never contradicts a send that really happened.
+ */
+export const UNCONFIRMED_SEND_THIS_TURN_NOTE =
+  '⚠️ Nothing was sent for this request. Only messages you confirmed earlier in this conversation ' +
+  'went out — if you asked for a new one just now, it has not been delivered.'
