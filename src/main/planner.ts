@@ -55,6 +55,7 @@ Rules:
 - Each step is a short imperative phrase a person could tick off (≤ 12 words).
 - Use 2 to ${MAX_STEPS} steps. Order them by dependency (a step that needs a previous result comes later). Merge trivial actions; never pad.
 - Prefer opening a DESKTOP app over its website when both exist (e.g. WhatsApp Desktop before WhatsApp Web).
+- Sending a WhatsApp message (or opening one WhatsApp chat) is ONE step — "Send <message> to <name> on WhatsApp" — never split into open app / search / open chat / type.
 - If the request is a single trivial action, or is just conversation / a question that needs no computer actions, return {"summary": "", "steps": []}.`
 
 /**

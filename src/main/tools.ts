@@ -107,6 +107,14 @@ import { originOf, isOriginGranted, listGrantedOrigins } from './browser/consent
 import { sanitizePageText, defangPageText } from './browser/sanitizer'
 import { defangIncoming } from './untrustedMessages'
 import { missingRecipientError } from './sendGuards'
+import {
+  openWhatsAppChat as openWhatsAppChatVerified,
+  sendWhatsAppMessage as sendWhatsAppMessageVerified,
+  resolveWhatsAppContact as resolveWhatsAppContactVerified,
+  type WaKey,
+  type WhatsAppDriver,
+  type WhatsAppUiProbe
+} from './whatsappAutomation'
 
 // execFile (no shell) is used so arguments are passed as an argv array —
 // there is no shell to interpret quotes, pipes, $(...) or `;`.
@@ -1418,6 +1426,191 @@ async function openWhatsAppChatViaKeyboard(contact: string, nut: any): Promise<v
 }
 
 /**
+ * Read-only UI Automation snapshot of WhatsApp Desktop (Windows): which element
+ * holds keyboard focus, and the text names in the open chat's header strip.
+ * This is how the open/send flow checks itself WITHOUT OCR (tesseract.js has
+ * crashed in the packaged build). It reads; it never clicks or types.
+ *
+ * Header strip: right of the chat list (x > 33% of the window) and within the
+ * top ~16%, where WhatsApp draws the open chat's name. Chrome caught by that
+ * band (call buttons, caption buttons, presence lines) is filtered out in
+ * whatsappAutomation.headerNameCandidates.
+ *
+ * Focus ownership is decided by walking the focused element's ancestors up to
+ * the WhatsApp window, not by process id: the WebView2 content runs in
+ * msedgewebview2.exe, so a process comparison would always say "outside".
+ */
+const WA_UIA_PROBE_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$AE = [System.Windows.Automation.AutomationElement]
+$TS = [System.Windows.Automation.TreeScope]
+$CT = [System.Windows.Automation.ControlType]
+$result = [ordered]@{ windowFound = $false; focusInWindow = $false; focused = $null; header = @() }
+$wa = $null
+foreach ($w in $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
+  $n = [string]$w.Current.Name
+  if ($n -match '^(\\(\\d+\\)\\s*)?WhatsApp(\\s+Beta)?$') { $wa = $w; break }
+}
+if ($wa -ne $null) {
+  $result.windowFound = $true
+  $f = $null
+  try { $f = $AE::FocusedElement } catch { $f = $null }
+  if ($f -ne $null) {
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $node = $f
+    $depth = 0
+    while ($node -ne $null -and $depth -lt 80) {
+      if ([System.Windows.Automation.Automation]::Compare($node, $wa)) { $result.focusInWindow = $true; break }
+      $node = $walker.GetParent($node)
+      $depth++
+    }
+    $val = $null
+    try {
+      $vp = $f.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+      $val = [string]$vp.Current.Value
+    } catch { $val = $null }
+    $result.focused = [ordered]@{
+      name = [string]$f.Current.Name
+      controlType = [string]$f.Current.ControlType.ProgrammaticName
+      automationId = [string]$f.Current.AutomationId
+      className = [string]$f.Current.ClassName
+      value = $val
+    }
+  }
+  try {
+    $r = $wa.Current.BoundingRectangle
+    if ($r.Width -gt 0 -and $r.Height -gt 0) {
+      $minX = $r.Left + $r.Width * 0.33
+      $maxY = $r.Top + [Math]::Max(110, $r.Height * 0.16)
+      $conds = [System.Windows.Automation.Condition[]]@(
+        [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, $CT::Text),
+        [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, $CT::Button),
+        [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, $CT::Hyperlink)
+      )
+      $or = [System.Windows.Automation.OrCondition]::new($conds)
+      $names = New-Object System.Collections.Generic.List[string]
+      foreach ($e in $wa.FindAll($TS::Descendants, $or)) {
+        $b = $e.Current.BoundingRectangle
+        if ($b.IsEmpty -or $b.Width -le 0) { continue }
+        if ($b.Left -lt $minX -or $b.Top -gt $maxY) { continue }
+        $nm = ([string]$e.Current.Name).Trim()
+        if ($nm.Length -ge 2 -and $nm.Length -le 120 -and -not $names.Contains($nm)) { $names.Add($nm) }
+        if ($names.Count -ge 25) { break }
+      }
+      $result.header = @($names)
+    }
+  } catch { }
+}
+$result | ConvertTo-Json -Compress -Depth 4
+`.trim()
+
+/** Exported for a parse-only syntax check in tests (never executed there). */
+export const WA_UIA_PROBE_SCRIPT_FOR_TESTS = WA_UIA_PROBE_SCRIPT
+
+/**
+ * Parse the probe script's JSON into a WhatsAppUiProbe, or null on anything
+ * malformed. PowerShell 5.1 can collapse a one-element array to a scalar, so a
+ * lone header string is accepted too. Exported for unit testing.
+ */
+export function parseWhatsAppUiProbe(stdout: string): WhatsAppUiProbe | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout.trim())
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  const str = (v: unknown): string => (typeof v === 'string' ? v : '')
+  const f = o.focused && typeof o.focused === 'object' ? (o.focused as Record<string, unknown>) : null
+  const header = Array.isArray(o.header)
+    ? o.header.filter((h): h is string => typeof h === 'string')
+    : typeof o.header === 'string'
+      ? [o.header]
+      : []
+  return {
+    windowFound: o.windowFound === true,
+    focusInWindow: o.focusInWindow === true,
+    focused: f
+      ? {
+          name: str(f.name),
+          controlType: str(f.controlType),
+          automationId: str(f.automationId),
+          className: str(f.className),
+          value: typeof f.value === 'string' ? f.value : null
+        }
+      : null,
+    header
+  }
+}
+
+/** UI Automation snapshot of WhatsApp; null off Windows or on any failure. */
+async function probeWhatsAppUi(): Promise<WhatsAppUiProbe | null> {
+  if (!IS_WIN) return null
+  try {
+    return parseWhatsAppUiProbe(await runPowerShellScript(WA_UIA_PROBE_SCRIPT))
+  } catch {
+    return null
+  }
+}
+
+/** The open chat's header strip in a WhatsApp window capture (right pane, top). */
+const WA_HEADER_REGION = { left: 0.36, top: 0, width: 0.64, height: 0.13 }
+
+/** The real driver: nut-js keystrokes, UI Automation probe, tesseract fallback. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function realWhatsAppDriver(nut: any): WhatsAppDriver {
+  const keys: Record<WaKey, unknown[]> = {
+    Escape: [nut.Key.Escape],
+    Enter: [nut.Key.Enter],
+    Down: [nut.Key.Down],
+    Delete: [nut.Key.Delete],
+    'Ctrl+F': [nut.Key.LeftControl, nut.Key.F],
+    'Ctrl+A': [nut.Key.LeftControl, nut.Key.A],
+    'Shift+Enter': [nut.Key.LeftShift, nut.Key.Enter]
+  }
+  return {
+    focusApp: launchAndFocusWhatsApp,
+    press: (key) => tapKeys(nut, ...keys[key]),
+    type: async (text) => {
+      await nut.keyboard.type(text)
+    },
+    wait: delay,
+    probe: probeWhatsAppUi,
+    // OCR is a fallback only: any failure (including the packaged build's
+    // tesseract crash) reads as "unavailable", never as an answer.
+    ocrHeader: async () => {
+      try {
+        return await ocrWhatsAppCandidates(WA_HEADER_REGION)
+      } catch {
+        return null
+      }
+    },
+    ocrSearchResults: async () => {
+      try {
+        return await ocrWhatsAppCandidates()
+      } catch {
+        return null
+      }
+    }
+  }
+}
+
+let whatsappDriverOverride: (() => WhatsAppDriver) | null = null
+
+/** Tests only: replace the native WhatsApp driver with a simulated one. */
+export function setWhatsAppDriverForTests(factory: (() => WhatsAppDriver) | null): void {
+  whatsappDriverOverride = factory
+}
+
+function whatsappDriver(): WhatsAppDriver {
+  return whatsappDriverOverride ? whatsappDriverOverride() : realWhatsAppDriver(loadNut())
+}
+
+/**
  * Pick WhatsApp's window out of a desktopCapturer window-source list, returning
  * its INDEX in the original array (so the caller can take its thumbnail), or
  * null when WhatsApp is not among them.
@@ -1625,13 +1818,28 @@ async function open_whatsapp_chat(args: Record<string, unknown>): Promise<ToolRe
   }
 
   try {
-    const nut = loadNut()
-    await openWhatsAppChatViaKeyboard(contact, nut)
+    const result = await openWhatsAppChatVerified(whatsappDriver(), contact, whatsappTimings())
+    if (result.status === 'wrong_chat') {
+      return {
+        ok: false,
+        error:
+          `I couldn't open the chat with "${contact}" — searching WhatsApp opened "${result.shown}" instead. ` +
+          `Tell me the exact name as it appears in WhatsApp.`
+      }
+    }
+    if (result.status === 'not_found') {
+      return { ok: false, error: `I couldn't open the chat with "${contact}" — ${result.reason}` }
+    }
+    const name = result.shown ?? result.searched
     return {
       ok: true,
       output:
-        `Opened WhatsApp and searched for "${contact}", then opened the top matching chat. ` +
-        `If the wrong chat opened or none did, tell me the contact's exact name as it appears in WhatsApp.`
+        result.confidence === 'confirmed'
+          ? `Opened your WhatsApp chat with "${name}".`
+          : result.confidence === 'chat_open'
+            ? `Opened a WhatsApp chat after searching for "${result.searched}" (I couldn't read its name back to double-check).`
+            : `Searched WhatsApp for "${result.searched}" and opened the top result, but I couldn't confirm on screen ` +
+              `that the chat opened — please check WhatsApp.`
     }
   } catch (err) {
     const stderr = (err as { stderr?: string }).stderr?.trim()
@@ -1709,11 +1917,12 @@ async function send_whatsapp_message(args: Record<string, unknown>): Promise<Too
     : ''
 
   try {
-    const nut = loadNut()
+    const driver = whatsappDriver()
+    const timings = whatsappTimings()
     let target = resolvedContact
 
     if (!target) {
-      const resolution = await resolveWhatsAppContact(contact, nut)
+      const resolution = await resolveWhatsAppContactVerified(driver, contact, timings, scoreContactCandidates)
       if (resolution.resolved) {
         target = resolution.resolved
       } else {
@@ -1721,45 +1930,50 @@ async function send_whatsapp_message(args: Record<string, unknown>): Promise<Too
         // into whatever happened to be selected, and ask the user to pick —
         // even the single-fallback (literal contact name) case still requires
         // an explicit click, never an automatic send.
-        await tapKeys(nut, nut.Key.Escape)
+        await driver.press('Escape')
         const choices = resolution.candidates.length > 0 ? resolution.candidates : [contact]
+        // OCR not running at all (it has crashed in the packaged app) is not
+        // "several chats match": say so, so a one-option picker reads as a
+        // check of the name rather than a riddle.
+        const label = resolution.ocrUnavailable
+          ? `I couldn't read WhatsApp's search results to double-check "${contact}". Send to the top WhatsApp result for this name?`
+          : `Which WhatsApp chat did you mean by "${contact}"?`
         return {
           ok: false,
           error: `Could not confidently find a single WhatsApp chat for "${contact}".`,
-          needsConfirmation: {
-            kind: 'choice',
-            label: `Which WhatsApp chat did you mean by "${contact}"?`,
-            choices
-          }
+          needsConfirmation: { kind: 'choice', label, choices }
         }
       }
     }
 
-    // Confirmed phase: re-search the exact resolved/picked string — deterministic,
-    // since it's now a literal match against what's on screen.
-    await launchAndFocusWhatsApp()
-    await searchWhatsAppFor(target, nut)
-    await openTopWhatsAppSearchResult(nut)
-
-    // The chat is open and the composer is focused; give it a beat to settle so
-    // the first keystrokes are not swallowed by the focus transition.
-    await delay(600)
-
-    // Type the message. Split on newlines and use Shift+Enter for each break so a
-    // multi-line message is composed in full, never submitted early.
-    const lines = message.replace(/\r\n/g, '\n').split('\n')
-    for (let i = 0; i < lines.length; i++) {
-      if (i > 0) await tapKeys(nut, nut.Key.LeftShift, nut.Key.Enter)
-      if (lines[i]) await nut.keyboard.type(lines[i])
+    // Confirmed phase: open the exact resolved/picked name, VERIFY the chat
+    // opened, type, send with one Enter, and check it left the message box.
+    // Every failure after the search step is a loud error, never "Sent".
+    const sent = await sendWhatsAppMessageVerified(driver, target, message, timings)
+    if (sent.status === 'not_opened') {
+      const why =
+        sent.open.status === 'wrong_chat' ? `searching WhatsApp opened "${sent.open.shown}" instead.` : sent.open.reason
+      return {
+        ok: false,
+        error:
+          `I couldn't open the chat with "${target}" — ${why} Nothing was sent. ` +
+          `Ask the user for the exact chat name as it appears in WhatsApp.`
+      }
     }
-    await delay(300)
-
-    // Send with a single Enter.
-    await tapKeys(nut, nut.Key.Enter)
-
+    if (sent.status === 'not_sent') {
+      return {
+        ok: false,
+        error:
+          `I opened the WhatsApp chat with "${target}" but couldn't send: ${sent.reason}. ` +
+          `Do not retry automatically — ask the user to check WhatsApp first.`
+      }
+    }
     return {
       ok: true,
-      output: `Sent your WhatsApp message to "${target}".`
+      output: sent.confirmed
+        ? `Sent your WhatsApp message to "${sent.open.shown ?? target}".`
+        : `Sent your WhatsApp message to "${target}" (typed it and pressed Enter; I couldn't confirm it on screen, ` +
+          `so the user may want to glance at WhatsApp). The request is complete — do not send it again.`
     }
   } catch (err) {
     const stderr = (err as { stderr?: string }).stderr?.trim()

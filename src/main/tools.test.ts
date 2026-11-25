@@ -49,8 +49,13 @@ import {
   SUBSCRIPTION_SERVICES,
   parseKeyCombo,
   pickWhatsAppWindowSource,
-  isWhatsAppChrome
+  isWhatsAppChrome,
+  setWhatsAppDriverForTests,
+  parseWhatsAppUiProbe,
+  WA_UIA_PROBE_SCRIPT_FOR_TESTS
 } from './tools'
+import { SimulatedWhatsApp } from './whatsappSim.testutil'
+import { execFileSync } from 'node:child_process'
 import {
   grantApp,
   revokeApp,
@@ -486,6 +491,143 @@ describe('send_whatsapp_message', () => {
     expect(open.description).toMatch(/nothing to say/i)
     expect(open.description).toMatch(/you MUST call send_whatsapp_message/i)
     expect(open.description).toMatch(/sends nothing/i)
+  })
+})
+
+// ── WhatsApp open/send end to end, against a SIMULATED WhatsApp ───────────────
+// Owner's packaged-build report: "opening whatsapp, searching the name, but
+// can't open the chat or can't send messages", and OCR (tesseract.js) crashes
+// in the packaged app. These run the real tool functions through executeTool
+// with the native driver swapped for whatsappSim.testutil — no real desktop,
+// app or account is touched.
+describe('WhatsApp open/send through executeTool (simulated WhatsApp)', () => {
+  let wa: SimulatedWhatsApp
+  beforeEach(() => {
+    wa = new SimulatedWhatsApp(['Ashu Kumar', 'Mom', 'Family', 'Study Group'])
+    setWhatsAppDriverForTests(() => wa)
+  })
+  afterEach(() => setWhatsAppDriverForTests(null))
+
+  it('contact found → waits for approval (no keystroke before it) → opens → sends', async () => {
+    const pending = await executeTool('send_whatsapp_message', { contact: 'Ashu Kumar', message: 'hi' }, { tier: 'free' })
+    expect(pending).toMatchObject({ status: 'pending_approval', tool: 'send_whatsapp_message' })
+    expect(wa.log).toEqual([]) // nothing happened in WhatsApp before the click
+
+    // The agent loop re-runs with bypassHitl only after the user clicks Allow.
+    const r = await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Ashu Kumar', message: 'hi' },
+      { tier: 'free', bypassHitl: true }
+    )
+    expect(r).toEqual({ ok: true, output: 'Sent your WhatsApp message to "Ashu Kumar".' })
+    expect(wa.sent).toEqual([{ to: 'Ashu Kumar', text: 'hi' }])
+  })
+
+  it('group: sends to a group chat the same way', async () => {
+    const r = await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Study Group', message: 'meeting at 5' },
+      { tier: 'free', bypassHitl: true }
+    )
+    expect(r).toMatchObject({ ok: true })
+    expect(wa.sent).toEqual([{ to: 'Study Group', text: 'meeting at 5' }])
+  })
+
+  it('not found: the picker re-run fails LOUDLY with "couldn\'t open the chat" and sends nothing', async () => {
+    const first = (await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Zoya', message: 'hello' },
+      { tier: 'free', bypassHitl: true }
+    )) as { ok: boolean; needsConfirmation?: { kind: string; choices?: string[] } }
+    expect(first.ok).toBe(false)
+    expect(first.needsConfirmation).toMatchObject({ kind: 'choice', choices: ['Zoya'] })
+
+    const r = (await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Zoya', message: 'hello', resolvedContact: 'Zoya' },
+      { tier: 'free', bypassHitl: true }
+    )) as { ok: boolean; error?: string }
+    expect(r.ok).toBe(false)
+    expect(r.error).toMatch(/I couldn't open the chat with "Zoya"/)
+    expect(r.error).toMatch(/Nothing was sent/)
+    expect(wa.sent).toEqual([])
+  })
+
+  it('OCR unavailable: the picker says why, and after the pick the keyboard path opens and sends', async () => {
+    wa.ocr = false
+    const first = (await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Mom', message: 'running late' },
+      { tier: 'free', bypassHitl: true }
+    )) as { ok: boolean; needsConfirmation?: { kind: string; label?: string; choices?: string[] } }
+    expect(first.needsConfirmation).toMatchObject({ kind: 'choice', choices: ['Mom'] })
+    expect(first.needsConfirmation?.label).toMatch(/couldn't read WhatsApp's search results/)
+    expect(wa.sent).toEqual([])
+
+    const r = await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Mom', message: 'running late', resolvedContact: 'Mom' },
+      { tier: 'free', bypassHitl: true }
+    )
+    expect(r).toMatchObject({ ok: true })
+    expect(wa.sent).toEqual([{ to: 'Mom', text: 'running late' }])
+  })
+
+  it('send that does not leave the box is reported as NOT sent, with a do-not-retry instruction', async () => {
+    wa.enterSends = false
+    const r = (await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Mom', message: 'hi', resolvedContact: 'Mom' },
+      { tier: 'free', bypassHitl: true }
+    )) as { ok: boolean; error?: string }
+    expect(r.ok).toBe(false)
+    expect(r.error).toMatch(/couldn't send/)
+    expect(r.error).toMatch(/Do not retry/)
+  })
+
+  it('open_whatsapp_chat: opens a found chat, and a missing one is an error, never a silent success', async () => {
+    const ok = await executeTool('open_whatsapp_chat', { contact: 'Family' }, { tier: 'free', bypassHitl: true })
+    expect(ok).toEqual({ ok: true, output: 'Opened your WhatsApp chat with "Family".' })
+
+    const missing = (await executeTool('open_whatsapp_chat', { contact: 'Zoya' }, { tier: 'free', bypassHitl: true })) as {
+      ok: boolean
+      error?: string
+    }
+    expect(missing.ok).toBe(false)
+    expect(missing.error).toMatch(/I couldn't open the chat with "Zoya"/)
+  })
+})
+
+describe('parseWhatsAppUiProbe + the UI Automation probe script', () => {
+  it('parses the probe JSON, including PowerShell 5.1\'s scalar-for-one-element arrays', () => {
+    const p = parseWhatsAppUiProbe(
+      JSON.stringify({
+        windowFound: true,
+        focusInWindow: true,
+        focused: { name: 'Type a message', controlType: 'ControlType.Edit', automationId: '', className: '', value: '' },
+        header: 'Mom'
+      })
+    )
+    expect(p).toMatchObject({ windowFound: true, focusInWindow: true, header: ['Mom'] })
+    expect(p?.focused?.value).toBe('')
+    expect(parseWhatsAppUiProbe('not json')).toBeNull()
+    expect(parseWhatsAppUiProbe('[]')).toBeNull()
+  })
+
+  // PARSE-ONLY syntax check on Windows: the script is handed to PowerShell's
+  // parser and never executed, so nothing on the real desktop is read.
+  it.skipIf(!IS_WIN)('the probe script parses as valid PowerShell (not executed)', () => {
+    const out = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '$e=$null; $t=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:OPENUI_PS_SRC,[ref]$t,[ref]$e); $e.Count'
+      ],
+      { env: { ...process.env, OPENUI_PS_SRC: WA_UIA_PROBE_SCRIPT_FOR_TESTS }, encoding: 'utf8' }
+    )
+    expect(out.trim()).toBe('0')
   })
 })
 

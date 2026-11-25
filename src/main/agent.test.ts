@@ -949,6 +949,48 @@ describe('handleChat — candidate picker (choice confirmation)', () => {
   })
 })
 
+// ── "open X on WhatsApp and send Y" must reach the WhatsApp tools ─────────────
+// Owner's packaged-build run log: one tool call, `open_app "Open WhatsApp"`, and
+// the run ended "success" — the chat never opened, nothing was sent. The loop
+// now routes that request to send_whatsapp_message even when the model picks
+// open_app, and never plans it into "Open WhatsApp" / "Search" / … steps.
+describe('handleChat — WhatsApp open+send routing', () => {
+  beforeEach(() => registerAgentIPC(win))
+
+  it('redirects open_app WhatsApp to send_whatsapp_message with the user’s own words', async () => {
+    h.state.responses = ['{"tool":"open_app","args":{"appName":"WhatsApp"}}', 'Done.']
+    await handleChat(win, 'open Ashu on WhatsApp and send hi there', 'free')
+    const calls = h.executeTool.mock.calls.map((c) => [c[0], c[1]])
+    expect(calls[0]).toEqual(['send_whatsapp_message', { contact: 'Ashu', message: 'hi there' }])
+    expect(calls.some((c) => c[0] === 'open_app')).toBe(false)
+  })
+
+  it('does not plan the request (planning made "Open WhatsApp" the first step)', async () => {
+    h.looksLikeTask.mockReturnValue(true)
+    h.state.responses = ['{"tool":"send_whatsapp_message","args":{"contact":"Ashu","message":"hi"}}', 'Done.']
+    await handleChat(win, 'open Ashu on WhatsApp and send hi', 'free')
+    expect(h.generatePlan).not.toHaveBeenCalled()
+  })
+
+  it('does not turn a later open_app WhatsApp into a second send', async () => {
+    h.state.responses = [
+      '{"tool":"send_whatsapp_message","args":{"contact":"Ashu","message":"hi"}}',
+      '{"tool":"open_app","args":{"appName":"WhatsApp"}}',
+      'Done.'
+    ]
+    await handleChat(win, 'open Ashu on WhatsApp and send hi', 'free')
+    const tools = h.executeTool.mock.calls.map((c) => c[0])
+    expect(tools.filter((t) => t === 'send_whatsapp_message')).toHaveLength(1)
+    expect(tools).toContain('open_app')
+  })
+
+  it('leaves a plain "open WhatsApp" on open_app', async () => {
+    h.state.responses = ['{"tool":"open_app","args":{"appName":"WhatsApp"}}', 'Opened.']
+    await handleChat(win, 'open WhatsApp', 'free')
+    expect(h.executeTool.mock.calls[0][0]).toBe('open_app')
+  })
+})
+
 // ── Tier-gate refusal is surfaced, never a silent dead end ────────────────────
 // A free user hitting a Pro-only tool (computer_use / browser_vision_act) gets an
 // ok:false with tierRequired. The model is told, but it can go quiet — leaving a

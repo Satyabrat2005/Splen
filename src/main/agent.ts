@@ -23,6 +23,7 @@ import {
   UNCONFIRMED_SEND_NOTE,
   type RecipientContext
 } from './sendGuards'
+import { parseWhatsAppIntent, redirectWhatsAppToolCall } from './whatsappIntent'
 import { getGithubToken, githubToolSchemas } from './github'
 import { getFigmaToken, figmaToolSchemas } from './figma'
 import { figmaBuildToolSchemas } from './figmaBuild'
@@ -585,6 +586,7 @@ function renderSystemPrompt(groups: Set<ToolGroup>, tier?: Tier): string {
     [has('calendar'), `- "schedule a meeting tomorrow at 3pm" → {"tool": "control_calendar", "args": {"action": "create", "eventDetails": {"title": "Meeting", "start": "2025-01-01T15:00:00"}}}`],
     [has('whatsapp'), `- "message Ashu on WhatsApp that I'll be 10 min late" → {"tool": "send_whatsapp_message", "args": {"contact": "Ashu", "message": "Hey, I'll be about 10 minutes late — see you soon!"}}`],
     [has('whatsapp'), `- "open my WhatsApp chat with Mom" (no message to send) → {"tool": "open_whatsapp_chat", "args": {"contact": "Mom"}}`],
+    [has('whatsapp'), `- "open Ashu on WhatsApp and send hi" → {"tool": "send_whatsapp_message", "args": {"contact": "Ashu", "message": "hi"}} (NOT open_app: it only launches WhatsApp and opens no chat)`],
     [has('email'), `- "email this to jane@acme.com" → {"tool": "send_email", "args": {"to": "jane@acme.com", "body": "..."}} (omit "subject" to have it derived automatically from the body)`],
     [has('email'), `- "draft an email to jane about the demo" (prepare, don't send) → {"tool": "create_email_draft", "args": {"to": "jane@acme.com", "body": "..."}}`],
     [has('email'), `- "check my latest email" / "find my email to the recruiter" → {"tool": "find_email_thread", "args": {"query": "recruiter"}}`]
@@ -626,7 +628,7 @@ ${examples
 Attached files — if the conversation contains a line like "[Attached file path: C:\\Users\\You\\resume.pdf]", that is a REAL file already saved on disk (the user picked it with a file dialog). Pass that exact path verbatim as send_email's attachmentPath. Never ask the user to upload it again, never invent a different path, and never claim you can't access local files when one is already given to you this way.
 
 CRITICAL — opening an app or browser vs. automating a web page. These are DIFFERENT tools; do not confuse them:
-- When the user asks to OPEN or LAUNCH an application or a browser for THEM to use ("open Edge", "open Chrome", "open my browser", "open WhatsApp"), ALWAYS use open_app. This launches their REAL installed app with their normal profile, logins and extensions.
+- When the user asks to OPEN or LAUNCH an application or a browser for THEM to use ("open Edge", "open Chrome", "open my browser", "open WhatsApp"), ALWAYS use open_app — unless they name a WhatsApp chat ("open Ashu on WhatsApp"), which is open_whatsapp_chat, or send_whatsapp_message when there is a message. This launches their REAL installed app with their normal profile, logins and extensions.
 - NEVER use browser_navigate just to "open a browser". browser_navigate opens a SEPARATE automation window (the user's installed browser driven by OpenUI in a dedicated profile) — use it ONLY when YOU need to read or interact with a web page to complete a task the user asked you to do.
 
 ${
@@ -2434,7 +2436,12 @@ async function runChatTurn(win: BrowserWindow, userMessage: string, tier: Tier, 
     // running anything. PR-review / designer flows keep their own scripted
     // multi-step prompts and are never re-planned here.
     let planSteps: PlanStepRow[] | null = null
-    if (!isPrReview && !isDesigner && !isPractice && looksLikeTask(userMessage)) {
+    // "open Ashu on WhatsApp and send hi" is ONE tool (send_whatsapp_message
+    // opens, types and sends). Planning it produced "Open WhatsApp" → "Search
+    // Ashu" → … and the first step ran as open_app, which opens no chat — the
+    // owner's "opened WhatsApp and stopped" report. Never plan it.
+    const whatsappIntent = parseWhatsAppIntent(userMessage)
+    if (!isPrReview && !isDesigner && !isPractice && !whatsappIntent && looksLikeTask(userMessage)) {
       let plan: Plan | null = null
       try {
         plan = await generatePlan(win, effectiveTier, userMessage)
@@ -2513,6 +2520,11 @@ async function runChatTurn(win: BrowserWindow, userMessage: string, tier: Tier, 
     // surfaced, we append it so the user always learns WHY it stopped short.
     let tierGate: { tool: string; tier: Tier } | null = null
 
+    // Set once a WhatsApp open/send has been attempted this turn, so a later
+    // `open_app WhatsApp` (the model "showing" the chat afterwards) is not
+    // redirected into a second send.
+    let whatsappHandled = false
+
     for (let turn = 0; turn < maxTurns; turn++) {
       trackEvent(Events.MODEL_ROUTE_SELECTED, {
         tier: effectiveTier,
@@ -2536,7 +2548,24 @@ async function runChatTurn(win: BrowserWindow, userMessage: string, tier: Tier, 
       })
       history.push({ role: 'assistant', content: responseText })
 
-      const toolCall = parseToolCall(responseText)
+      let toolCall = parseToolCall(responseText)
+      // The user asked to open a WhatsApp chat (and maybe send something), but
+      // the model reached for a call that cannot do it — `open_app WhatsApp`
+      // launches the app and stops; `open_whatsapp_chat` with a message to
+      // deliver opens the chat and sends nothing. Swap in the call that does
+      // what the user typed. Only the user's own words drive this (never tool
+      // output), and the replacement goes through the same approval card and
+      // send guards as any model call: this picks the tool, it cannot send.
+      if (toolCall && !whatsappHandled) {
+        const redirected = redirectWhatsAppToolCall(toolCall, userMessage)
+        if (redirected) {
+          console.log(`[agent] redirected ${toolCall.tool} → ${redirected.tool} (user asked for a WhatsApp chat)`)
+          toolCall = { ...toolCall, tool: redirected.tool, args: redirected.args }
+        }
+      }
+      if (toolCall && (toolCall.tool === 'send_whatsapp_message' || toolCall.tool === 'open_whatsapp_chat')) {
+        whatsappHandled = true
+      }
       const malformed = !toolCall && looksLikeAttemptedToolCall(responseText)
       // Reveal any withheld output that turned out NOT to be a real (or attempted) tool call.
       gate.finalize(toolCall !== null || malformed)
