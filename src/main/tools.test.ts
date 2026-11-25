@@ -51,6 +51,7 @@ import {
   pickWhatsAppWindowSource,
   isWhatsAppChrome,
   setWhatsAppDriverForTests,
+  setNativeInputLoaderForTests,
   parseWhatsAppUiProbe,
   WA_UIA_PROBE_SCRIPT_FOR_TESTS
 } from './tools'
@@ -502,11 +503,46 @@ describe('send_whatsapp_message', () => {
 // app or account is touched.
 describe('WhatsApp open/send through executeTool (simulated WhatsApp)', () => {
   let wa: SimulatedWhatsApp
+  // SAFETY: vi.mock cannot intercept tools.ts's require() of nut-js, so the
+  // real keyboard driver is guarded twice: loadNut() refuses under vitest, and
+  // here the loader is a spy that throws. Every test asserts it never ran —
+  // proof that only the simulated driver received keystrokes.
+  const nutLoader = vi.fn(() => {
+    throw new Error('BLOCKED: real nut-js requested in a unit test')
+  })
   beforeEach(() => {
+    nutLoader.mockClear()
+    setNativeInputLoaderForTests(nutLoader)
     wa = new SimulatedWhatsApp(['Ashu Kumar', 'Mom', 'Family', 'Study Group'])
     setWhatsAppDriverForTests(() => wa)
   })
-  afterEach(() => setWhatsAppDriverForTests(null))
+  afterEach(() => {
+    expect(nutLoader).not.toHaveBeenCalled()
+    setWhatsAppDriverForTests(null)
+    setNativeInputLoaderForTests(null)
+  })
+
+  it('the keyboard guard intercepts: with no simulated driver the real one is refused before any key or launch', async () => {
+    setWhatsAppDriverForTests(null)
+    const r = (await executeTool('open_whatsapp_chat', { contact: 'Mom' }, { tier: 'free', bypassHitl: true })) as {
+      ok: boolean
+      error?: string
+    }
+    expect(r.ok).toBe(false)
+    expect(r.error).toMatch(/BLOCKED: real nut-js/)
+    expect(nutLoader).toHaveBeenCalledTimes(1)
+    nutLoader.mockClear() // the one deliberate call; keeps the afterEach invariant
+    // And without the spy, loadNut itself refuses under vitest. Hard stop first
+    // if the env marker the guard relies on were ever missing.
+    expect(process.env.VITEST).toBeTruthy()
+    if (!process.env.VITEST) return
+    setNativeInputLoaderForTests(null)
+    const r2 = (await executeTool('open_whatsapp_chat', { contact: 'Mom' }, { tier: 'free', bypassHitl: true })) as {
+      ok: boolean
+      error?: string
+    }
+    expect(r2.error).toMatch(/Refusing to load the real nut-js/)
+  })
 
   it('contact found → waits for approval (no keystroke before it) → opens → sends', async () => {
     const pending = await executeTool('send_whatsapp_message', { contact: 'Ashu Kumar', message: 'hi' }, { tier: 'free' })

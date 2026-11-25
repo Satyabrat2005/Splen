@@ -751,9 +751,35 @@ async function list_apps(args: Record<string, unknown>): Promise<ToolResult> {
 // search_files also uses SENSITIVE_PATH_RE to withhold credential/token paths
 // (AppData, ~/.ssh, ~/.aws …) from the model, even though they sit inside $HOME.
 
+/**
+ * True inside a vitest worker. vi.mock does NOT intercept the plain require()
+ * that loads nut-js, so a unit test that reached loadNut() used to get the REAL
+ * keyboard driver and type into whatever window had focus on the developer's
+ * machine. Under vitest the real driver is refused outright; tests inject a fake.
+ */
+function underUnitTest(): boolean {
+  return Boolean(process.env.VITEST)
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let nativeInputLoaderOverride: (() => any) | null = null
+
+/** Tests only: replace the nut-js loader (e.g. with a spy that throws). */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function setNativeInputLoaderForTests(loader: (() => any) | null): void {
+  nativeInputLoaderOverride = loader
+}
+
 /** Lazily load nut-js, falling back to the community fork (same public API). */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function loadNut(): any {
+  if (nativeInputLoaderOverride) return nativeInputLoaderOverride()
+  if (underUnitTest()) {
+    throw new Error(
+      'Refusing to load the real nut-js keyboard/mouse driver under vitest — it would type on this machine. ' +
+        'Inject a fake (setWhatsAppDriverForTests / setNativeInputLoaderForTests).'
+    )
+  }
   return requireFirst(['@nut-tree/nut-js', '@nut-tree-fork/nut-js'])
 }
 
@@ -1353,6 +1379,8 @@ function whatsappTimings(): {
  * Callers must have already passed checkAccessibility().
  */
 async function launchAndFocusWhatsApp(): Promise<void> {
+  // Never launch/foreground the developer's real WhatsApp from a unit test.
+  if (underUnitTest()) throw new Error('Refusing to launch the real WhatsApp under vitest — inject a fake driver.')
   const { launchMs } = whatsappTimings()
   if (IS_MAC) {
     await runAppleScript('tell application "WhatsApp" to activate')
@@ -1549,7 +1577,7 @@ export function parseWhatsAppUiProbe(stdout: string): WhatsAppUiProbe | null {
 
 /** UI Automation snapshot of WhatsApp; null off Windows or on any failure. */
 async function probeWhatsAppUi(): Promise<WhatsAppUiProbe | null> {
-  if (!IS_WIN) return null
+  if (!IS_WIN || underUnitTest()) return null
   try {
     return parseWhatsAppUiProbe(await runPowerShellScript(WA_UIA_PROBE_SCRIPT))
   } catch {
