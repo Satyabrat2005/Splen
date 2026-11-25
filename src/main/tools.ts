@@ -39,6 +39,8 @@ import {
   findBadgeRows,
   findPaneSplit,
   parseChatList,
+  asWhatsAppReadError,
+  WhatsAppReadError,
   type ListedChat
 } from './whatsappLayout'
 import { database } from './database'
@@ -1506,14 +1508,20 @@ async function ocrWhatsAppCandidates(region?: {
 }): Promise<string[]> {
   const windowPng = await captureWhatsAppWindowPng()
   if (!windowPng) {
-    throw new Error(
+    throw new WhatsAppReadError(
+      'no_window',
       'Could not find a capturable WhatsApp window. Make sure WhatsApp Desktop is open and not minimized.'
     )
   }
   // A failed crop falls back to the whole WINDOW, never the whole screen — the
   // degraded case is still scoped to WhatsApp.
   const pngBuffer = region ? ((await cropPngRegion(windowPng, region)) ?? windowPng) : windowPng
-  const text = await ocrImage(pngBuffer, configuredOcrLang())
+  let text: string
+  try {
+    text = await ocrImage(pngBuffer, configuredOcrLang())
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'ocr_failed', 'The screen-text reader (OCR) failed')
+  }
 
   const seen = new Set<string>()
   const candidates: string[] = []
@@ -1571,15 +1579,25 @@ export function scoreContactCandidates(contact: string, lines: string[]): Contac
  *
  * Fails closed by construction: any OCR/capture error is swallowed into an
  * unresolved result (empty candidates), never a guessed selection.
+ *
+ * `propagateReadErrors` is for the READ paths (summaries): there "could not
+ * read the screen" and "no such chat" mean different things to the user, so a
+ * capture/OCR failure is rethrown as a WhatsAppReadError instead of being
+ * folded into "unresolved". It still never guesses a selection.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function resolveWhatsAppContact(contact: string, nut: any): Promise<ContactResolution> {
+async function resolveWhatsAppContact(
+  contact: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  nut: any,
+  opts: { propagateReadErrors?: boolean } = {}
+): Promise<ContactResolution> {
   await launchAndFocusWhatsApp()
   await searchWhatsAppFor(contact, nut)
   try {
     const lines = await ocrWhatsAppCandidates()
     return scoreContactCandidates(contact, lines)
-  } catch {
+  } catch (err) {
+    if (opts.propagateReadErrors) throw asWhatsAppReadError(err, 'ocr_failed', 'Could not read WhatsApp search results')
     return { resolved: null, candidates: [] }
   }
 }
@@ -2324,60 +2342,118 @@ async function captureWhatsAppPanes(): Promise<{
   }
 }
 
+/** The permission failure, worded for the user. Only reachable on macOS. */
+function whatsAppPermissionError(): WhatsAppReadError {
+  return new WhatsAppReadError(
+    'permission',
+    'OpenUI does not have the Accessibility permission it needs to read WhatsApp ' +
+      '(System Settings → Privacy & Security → Accessibility).'
+  )
+}
+
+/** Bring WhatsApp forward, turning a launch/focus failure into a typed one. */
+async function focusWhatsAppForRead(): Promise<void> {
+  try {
+    await launchAndFocusWhatsApp()
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'no_window', 'Could not open or focus WhatsApp Desktop')
+  }
+}
+
+/** Capture the two panes, or throw a typed reason — never a silent null. */
+async function captureWhatsAppPanesForRead(): Promise<NonNullable<Awaited<ReturnType<typeof captureWhatsAppPanes>>>> {
+  let panes: Awaited<ReturnType<typeof captureWhatsAppPanes>>
+  try {
+    panes = await captureWhatsAppPanes()
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'unreadable', 'Could not capture the WhatsApp window')
+  }
+  if (!panes) {
+    throw new WhatsAppReadError(
+      'no_window',
+      'Could not find a capturable WhatsApp window. Make sure WhatsApp Desktop is open and not minimised.'
+    )
+  }
+  return panes
+}
+
+/** OCR one pane, turning an engine failure into a typed one. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function ocrWhatsAppPane(pane: any): Promise<Awaited<ReturnType<typeof ocrImageLines>>> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const Jimp = require('jimp') as any
+  let png: Buffer
+  try {
+    png = await pane.getBufferAsync(Jimp.MIME_PNG)
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'unreadable', 'Could not encode the WhatsApp capture')
+  }
+  try {
+    return await ocrImageLines(png, configuredOcrLang())
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'ocr_failed', 'The screen-text reader (OCR) failed')
+  }
+}
+
 /**
  * The chats WhatsApp's list is showing, each marked unread or not by its green
  * badge. Reads the screen only — nothing is opened, so nothing is marked read.
- * Never throws: [] when WhatsApp cannot be focused or captured.
+ *
+ * THROWS a WhatsAppReadError when the screen could not be read (no permission,
+ * no window, OCR failure). It used to return [] for all of those, and the
+ * summary reported that [] as an empty inbox — see WhatsAppReadError. Returns
+ * [] only when the read worked and no chat rows could be made out.
  */
 export async function readWhatsAppChatList(): Promise<ListedChat[]> {
-  if (!checkAccessibility()) return []
-  try {
-    await launchAndFocusWhatsApp()
-    await delay(400)
-    const panes = await captureWhatsAppPanes()
-    if (!panes) return []
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const Jimp = require('jimp') as any
-    const lines = await ocrImageLines(await panes.list.getBufferAsync(Jimp.MIME_PNG), configuredOcrLang())
-    // Everything down to the filter chips ("All", "Unread 183") is header; the
-    // green "All" chip would otherwise read as an unread badge.
-    const chip = lines.find((l) => /\bunread\b|^all\b/i.test(l.text))
-    const headerBottom = chip ? chip.y1 + 4 : Math.round(panes.list.bitmap.height * 0.25)
-    const chats = parseChatList(lines, findBadgeRows(panes.list.bitmap, headerBottom), headerBottom)
-    // Chat names and previews are written by other people: defang both.
-    return chats.map((c) => ({ ...c, name: defangIncoming(c.name), preview: defangIncoming(c.preview) }))
-  } catch {
-    return []
-  }
+  if (!checkAccessibility()) throw whatsAppPermissionError()
+  await focusWhatsAppForRead()
+  await delay(400)
+  const panes = await captureWhatsAppPanesForRead()
+  const lines = await ocrWhatsAppPane(panes.list)
+  // Everything down to the filter chips ("All", "Unread 183") is header; the
+  // green "All" chip would otherwise read as an unread badge.
+  const chip = lines.find((l) => /\bunread\b|^all\b/i.test(l.text))
+  const headerBottom = chip ? chip.y1 + 4 : Math.round(panes.list.bitmap.height * 0.25)
+  const chats = parseChatList(lines, findBadgeRows(panes.list.bitmap, headerBottom), headerBottom)
+  // Chat names and previews are written by other people: defang both.
+  return chats.map((c) => ({ ...c, name: defangIncoming(c.name), preview: defangIncoming(c.preview) }))
 }
 
 /**
  * Open one WhatsApp chat (verified, like send_whatsapp_message) and read the
  * visible conversation, oldest line first. For summaries: the conversation pane
- * only, up to `maxLines` lines. Never throws: [] when the contact can't be
- * matched unambiguously or WhatsApp can't be read.
+ * only, up to `maxLines` lines.
+ *
+ * Returns [] when the contact cannot be matched unambiguously (the chat was not
+ * found — nothing was opened). THROWS a WhatsAppReadError when WhatsApp itself
+ * could not be read, so the summary can say "couldn't read" instead of "nothing
+ * from them".
  */
 export async function readWhatsAppConversation(name: string, maxLines = 40): Promise<string[]> {
-  if (!checkAccessibility()) return []
+  if (!checkAccessibility()) throw whatsAppPermissionError()
+  let nut: ReturnType<typeof loadNut>
   try {
-    const nut = loadNut()
-    const resolution = await resolveWhatsAppContact(name, nut)
-    if (!resolution.resolved) return []
+    nut = loadNut()
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'no_window', 'Keyboard automation is unavailable')
+  }
+  let resolution: ContactResolution
+  try {
+    resolution = await resolveWhatsAppContact(name, nut, { propagateReadErrors: true })
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'no_window', 'Could not search WhatsApp')
+  }
+  if (!resolution.resolved) return []
+  try {
     await searchWhatsAppFor(resolution.resolved, nut)
     await openTopWhatsAppSearchResult(nut)
-    await delay(800)
-    const panes = await captureWhatsAppPanes()
-    if (!panes) return []
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const Jimp = require('jimp') as any
-    const lines = await ocrImageLines(
-      await panes.conversation.getBufferAsync(Jimp.MIME_PNG),
-      configuredOcrLang()
-    )
-    return conversationLines(lines).slice(-maxLines).map(defangIncoming)
-  } catch {
-    return []
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'no_window', 'Could not open the WhatsApp chat')
   }
+  await delay(800)
+  const panes = await captureWhatsAppPanesForRead()
+  const lines = await ocrWhatsAppPane(panes.conversation)
+  return conversationLines(lines).slice(-maxLines).map(defangIncoming)
 }
 
 /**

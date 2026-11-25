@@ -59,6 +59,7 @@ import {
   WHATSAPP_CONVERSATION_LINES,
   WHATSAPP_DEEP_READS,
   defaultInboxDeps,
+  channelNamedBy,
   type InboxDeps,
   type InboxSummaryData,
   type ChannelRead,
@@ -663,10 +664,183 @@ describe('WhatsApp readers built on the chat list and conversation pane', () => 
     expect(read.status === 'ok' && read.detail).toMatch(/no unread/i)
   })
 
-  it('says plainly when the chat list could not be read', async () => {
+  it('says plainly when the chat list could not be made out — as an error, not ok', async () => {
     const deps = defaultInboxDeps({ ...base, chatList: async () => [] })
     const read = await deps.whatsapp({ limit: 10 })
-    expect(read.status === 'ok' && read.detail).toMatch(/could not read the whatsapp chat list/i)
+    expect(read.status).toBe('error')
+    expect(read.detail).toMatch(/could not read whatsapp.*not an empty inbox/is)
+  })
+})
+
+// Live test of the packaged build (WhatsApp open and logged in, OCR crashing):
+// "read recent activities" → "your inbox appears to be empty". The read had
+// failed; the summary called it ok. These pin the outcomes apart.
+describe('WhatsApp read outcomes — read OK vs could not read', () => {
+  const base = {
+    unreadSenders: async () => [],
+    readChat: async () => ({ fullText: '', recentContext: [] })
+  }
+  const notConnected = async (): Promise<ChannelRead> => ({ status: 'not_connected', detail: 'not set up' })
+  /** WhatsApp from the given readers; the three API channels unconfigured, as for a new user. */
+  function newUserDeps(whatsapp: InboxDeps['whatsapp']): InboxDeps {
+    return { whatsapp, telegram: notConnected, slack: notConnected, gmail: notConnected }
+  }
+
+  it('with NO linked contacts, a whole-inbox read still reads the WhatsApp screen', async () => {
+    enableInbox()
+    expect(database.contacts.listContacts()).toHaveLength(0)
+    const chatList = vi.fn(async () => [{ name: 'Mom', preview: 'call me', unread: true }])
+    const readConversation = vi.fn(async () => ['are you free later?'])
+    const summary = await summarize(
+      {},
+      newUserDeps(defaultInboxDeps({ ...base, chatList, readConversation }).whatsapp)
+    )
+    expect(chatList).toHaveBeenCalledTimes(1)
+    expect(readConversation).toHaveBeenCalledWith('Mom')
+    expect(report(summary, 'whatsapp').status).toBe('ok')
+    expect(report(summary, 'whatsapp').items.map((i) => i.preview)).toEqual(['are you free later?'])
+  })
+
+  it('contact="whatsapp" reads the WhatsApp screen, not a chat named "whatsapp"', async () => {
+    enableInbox()
+    const chatList = vi.fn(async () => [{ name: 'Mom', preview: 'ok', unread: false }])
+    const readConversation = vi.fn(async () => ['must not be opened'])
+    const summary = await summarize(
+      { contact: 'whatsapp' },
+      newUserDeps(defaultInboxDeps({ ...base, chatList, readConversation }).whatsapp)
+    )
+    expect(summary.scope).toBe('everything')
+    expect(chatList).toHaveBeenCalledTimes(1)
+    expect(readConversation).not.toHaveBeenCalled()
+    expect(report(summary, 'whatsapp').status).toBe('ok')
+    // No "no handle linked for whatsapp" on the other channels.
+    for (const ch of ['telegram', 'slack', 'gmail'] as IdentityChannel[]) {
+      expect(report(summary, ch).status).toBe('not_requested')
+    }
+  })
+
+  it('OCR throwing → user-visible "could not read WhatsApp", never "empty"', async () => {
+    enableInbox()
+    const deps = newUserDeps(
+      defaultInboxDeps({
+        ...base,
+        chatList: async () => {
+          throw new TypeError('Only absolute URLs are supported')
+        }
+      }).whatsapp
+    )
+    const result = await summarizeInbox({}, deps)
+    const summary = await summarize({}, deps)
+    expect(report(summary, 'whatsapp').status).toBe('error')
+    expect(report(summary, 'whatsapp').items).toEqual([])
+    expect(report(summary, 'whatsapp').detail).toMatch(/COULD NOT READ WhatsApp: .*Only absolute URLs/)
+    expect(report(summary, 'whatsapp').detail).toMatch(/NOT an empty inbox/)
+    expect(summary.totals.channelsRead).toBe(0)
+    expect(result.output).toMatch(/READ FAILED: WhatsApp could not be read/)
+    expect(result.output).toMatch(/Do NOT say their WhatsApp is empty/)
+    expect(result.output).toMatch(/NOTHING WAS READ on any channel/)
+  })
+
+  it('OCR hanging → times out with a message instead of hanging the turn', async () => {
+    enableInbox()
+    const deps = newUserDeps(
+      defaultInboxDeps({ ...base, chatList: () => new Promise<never>(() => {}) }, { listMs: 40 }).whatsapp
+    )
+    const summary = await summarize({}, deps)
+    expect(report(summary, 'whatsapp').status).toBe('error')
+    expect(report(summary, 'whatsapp').detail).toMatch(/did not finish within 40 ms/)
+    expect(report(summary, 'whatsapp').detail).toMatch(/stopped responding/)
+  })
+
+  it('genuinely nothing unread → ok and "nothing new", with no failure warning', async () => {
+    enableInbox()
+    const deps = newUserDeps(
+      defaultInboxDeps({
+        ...base,
+        chatList: async () => [
+          { name: 'Mom', preview: 'ok', unread: false },
+          { name: 'Work', preview: 'thanks', unread: false }
+        ],
+        readConversation: async () => {
+          throw new Error('must not open anything')
+        }
+      }).whatsapp
+    )
+    const result = await summarizeInbox({}, deps)
+    const summary = await summarize({}, deps)
+    expect(report(summary, 'whatsapp').status).toBe('ok')
+    expect(report(summary, 'whatsapp').detail).toMatch(/nothing new/i)
+    expect(result.output).not.toMatch(/READ FAILED: WhatsApp/)
+    expect(result.output).not.toMatch(/NOTHING WAS READ/)
+  })
+
+  it('a chat that hangs while opening stops further opens and is shown from its preview', async () => {
+    const opened: string[] = []
+    const deps = defaultInboxDeps(
+      {
+        ...base,
+        chatList: async () => [
+          { name: 'Mom', preview: 'call me', unread: true },
+          { name: 'Work', preview: 'standup moved', unread: true }
+        ],
+        readConversation: (name) => {
+          opened.push(name)
+          return new Promise<never>(() => {})
+        }
+      },
+      { chatMs: 30 }
+    )
+    const read = await deps.whatsapp({ limit: 10 })
+    expect(opened).toEqual(['Mom'])
+    expect(read.status).toBe('ok')
+    expect(read.status === 'ok' && read.items.map((i) => i.preview)).toEqual(['call me', 'standup moved'])
+    expect(read.detail).toMatch(/Could not open any of them/)
+    expect(read.detail).toMatch(/Opening chats failed \(.*did not finish within 30 ms\).*NOT read/s)
+  })
+
+  it('a person-scoped read that throws is an error, not "nothing from them"', async () => {
+    const deps = defaultInboxDeps({
+      ...base,
+      readConversation: async () => {
+        throw new TypeError('Only absolute URLs are supported')
+      }
+    })
+    const read = await deps.whatsapp({ handle: 'Ashu', limit: 10 })
+    expect(read.status).toBe('error')
+    expect(read.detail).toMatch(/COULD NOT READ WhatsApp/)
+  })
+
+  it('a person-scoped read that finds no chat is an error that asks for the exact name', async () => {
+    const deps = defaultInboxDeps({ ...base, readConversation: async () => [] })
+    const read = await deps.whatsapp({ handle: 'Ashu', limit: 10 })
+    expect(read.status).toBe('error')
+    expect(read.detail).toMatch(/NOT evidence they sent nothing/)
+  })
+})
+
+describe('channelNamedBy — an app name is a channel filter, not a person', () => {
+  it.each([
+    ['whatsapp', 'whatsapp'],
+    ['WhatsApp', 'whatsapp'],
+    ['my whatsapp messages', 'whatsapp'],
+    ['whats app', 'whatsapp'],
+    ['telegram chats', 'telegram'],
+    ['slack', 'slack'],
+    ['my email', 'gmail'],
+    ['recent activity', 'all'],
+    ['everything', 'all'],
+    ['Ashu', null],
+    ['Mom', null],
+    ['Coding Club', null]
+  ])('%s → %s', (text, expected) => {
+    expect(channelNamedBy(text)).toBe(expected)
+  })
+
+  it('a saved contact who really is called that still wins', async () => {
+    enableInbox()
+    linkIdentity({ name: 'Slack', channel: 'whatsapp', handle: 'Slack' })
+    const summary = await summarize({ contact: 'Slack' })
+    expect(summary.scope).toBe('contact')
   })
 })
 

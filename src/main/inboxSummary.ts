@@ -40,7 +40,12 @@ import { isGmailConnected, findEmailThread, sendGmailMessage } from './gmail'
 import type { ExecutorContext, ToolResult, ToolSchema } from './tools'
 import { defangIncoming, wrapUntrustedMessages } from './untrustedMessages'
 import { recordReadItems } from './channelMemory'
-import { searchableName, type ListedChat } from './whatsappLayout'
+import {
+  searchableName,
+  asWhatsAppReadError,
+  WhatsAppReadError,
+  type ListedChat
+} from './whatsappLayout'
 
 /** Persisted setting key: see isUnifiedInboxEnabled. */
 export const UNIFIED_INBOX_SETTING_KEY = 'unified_inbox_enabled'
@@ -207,6 +212,69 @@ export const MAX_PREVIEW_CHARS = 300
 /** The preview for a WhatsApp chat that looks unread but was not opened. */
 export const WHATSAPP_UNREAD_PREVIEW = '(unread chat — contents not read)'
 
+/**
+ * Time budgets for the WhatsApp screen reads. Each covers focusing the window,
+ * capture and OCR (the conversation read also searches and opens the chat).
+ *
+ * WHY THESE EXIST. Nothing above the tool bounds a tool call, so a hung capture
+ * or a wedged OCR worker hung the whole turn with no answer at all. On timeout
+ * the channel reports `error` with the reason; the abandoned read may finish in
+ * the background, which is harmless because it only reads — and no further
+ * chat is opened after a failure, so two keyboard-driven reads never overlap.
+ */
+export const WHATSAPP_LIST_TIMEOUT_MS = 45_000
+export const WHATSAPP_CHAT_TIMEOUT_MS = 45_000
+
+export interface WhatsAppTimeouts {
+  listMs: number
+  chatMs: number
+}
+
+/** Reject with a WhatsAppReadError('timeout') if `work` has not settled in `ms`. */
+export function withTimeout<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const span = ms >= 1000 ? `${Math.round(ms / 1000)} seconds` : `${ms} ms`
+      reject(new WhatsAppReadError('timeout', `${what} did not finish within ${span}`))
+    }, ms)
+  })
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer))
+}
+
+/** What to tell the user, per failure kind, about getting a read to work. */
+const WHATSAPP_FAILURE_HINT: Record<WhatsAppReadError['reason'], string> = {
+  permission: '',
+  no_window: ' Open WhatsApp Desktop (logged in, not minimised) and ask again.',
+  ocr_failed: ' The on-screen text reader is failing in this install — an app problem, not your messages.',
+  timeout: ' WhatsApp or the on-screen text reader stopped responding. Try again in a moment.',
+  unreadable: ' Bring WhatsApp to the front and ask again.'
+}
+
+/** Drop trailing periods/space so a sentence can be appended cleanly. */
+function sentence(text: string): string {
+  return text.replace(/[.\s]+$/, '')
+}
+
+/**
+ * The detail for a WhatsApp read that did not happen. Says outright that it is
+ * not an empty result: the model repeats what this payload implies, and "no
+ * items" from a failed read is exactly what came back as "your inbox is empty".
+ */
+export function whatsappFailureDetail(err: unknown): string {
+  const e = asWhatsAppReadError(err, 'unreadable', 'Reading WhatsApp failed')
+  return (
+    `COULD NOT READ WhatsApp: ${sentence(e.message)}.${WHATSAPP_FAILURE_HINT[e.reason]} ` +
+    'Nothing on WhatsApp was checked, so this is NOT an empty inbox and NOT evidence that nobody wrote.'
+  )
+}
+
+/** The list read worked but no chat rows could be made out of it. */
+export const WHATSAPP_NO_CHATS_DETAIL =
+  'COULD NOT READ WhatsApp: its window was captured but no chats could be made out — WhatsApp may ' +
+  'still be loading, showing its login/QR screen, or be covered by another window. Nothing on ' +
+  'WhatsApp was checked, so this is NOT an empty inbox.'
+
 function clip(text: string): string {
   const flat = text.replace(/\s+/g, ' ').trim()
   return flat.length > MAX_PREVIEW_CHARS ? `${flat.slice(0, MAX_PREVIEW_CHARS)}…` : flat
@@ -230,46 +298,79 @@ export function emailAddressOf(header: string): string {
  * detail line says so; the remaining unread chats are reported from the list
  * alone and stay unread.
  */
-async function readWhatsAppInbox(whatsapp: WhatsAppReaders, limit: number): Promise<ChannelRead> {
-  const listed = (await whatsapp.chatList?.()) ?? []
-  if (listed.length === 0) {
-    return {
-      status: 'ok',
-      items: [],
-      detail:
-        'Could not read the WhatsApp chat list — WhatsApp Desktop may be closed, still loading, ' +
-        'or minimised. Open it and try again.'
-    }
+async function readWhatsAppInbox(
+  whatsapp: WhatsAppReaders,
+  chatList: () => Promise<ListedChat[]>,
+  limit: number,
+  timeouts: WhatsAppTimeouts
+): Promise<ChannelRead> {
+  let listed: ListedChat[]
+  try {
+    listed = await withTimeout(chatList(), timeouts.listMs, 'Reading the WhatsApp chat list')
+  } catch (err) {
+    return { status: 'error', detail: whatsappFailureDetail(err) }
   }
+  // Read OK but nothing recognisable: a logged-in WhatsApp always lists chats,
+  // so this is a read that did not work, not an inbox with nothing in it.
+  if (listed.length === 0) return { status: 'error', detail: WHATSAPP_NO_CHATS_DETAIL }
+
   const unread = listed.filter((c) => c.unread)
   if (unread.length === 0) {
     return {
       status: 'ok',
       items: listed.slice(0, limit).map((c) => ({ source: c.name, from: c.name, preview: c.preview })),
-      detail: 'No unread WhatsApp chats are showing. These are the most recent chats and their last message.'
+      detail:
+        'Read WhatsApp successfully — nothing new: no unread WhatsApp chats are showing. ' +
+        'These are the most recent chats and their last message.'
     }
   }
   const items: RawItem[] = []
   const deep = unread.slice(0, WHATSAPP_DEEP_READS)
+  let opened = 0
+  let openFailure: string | null = null
   for (const chat of deep) {
-    const lines = whatsapp.readConversation ? await whatsapp.readConversation(searchableName(chat.name)) : []
+    let lines: string[] = []
+    // After one failed open, stop opening: the next would likely fail the same
+    // way, and an abandoned (timed-out) read may still be driving the keyboard.
+    if (whatsapp.readConversation && openFailure === null) {
+      try {
+        lines = await withTimeout(
+          whatsapp.readConversation(searchableName(chat.name)),
+          timeouts.chatMs,
+          'Opening an unread WhatsApp chat'
+        )
+      } catch (err) {
+        openFailure = sentence(asWhatsAppReadError(err, 'unreadable', 'Opening a chat failed').message)
+      }
+    }
     if (lines.length === 0) {
       items.push({ source: chat.name, from: chat.name, preview: chat.preview || WHATSAPP_UNREAD_PREVIEW })
       continue
     }
+    opened++
     for (const line of lines.slice(-12)) items.push({ source: chat.name, from: chat.name, preview: line })
   }
   for (const chat of unread.slice(WHATSAPP_DEEP_READS, WHATSAPP_DEEP_READS + limit)) {
     items.push({ source: chat.name, from: chat.name, preview: chat.preview || WHATSAPP_UNREAD_PREVIEW })
   }
   const more = unread.length - deep.length
+  const openedPart =
+    opened === deep.length
+      ? `Opened and read the first ${opened} (WhatsApp now shows them as read)`
+      : opened > 0
+        ? `Opened and read ${opened} of the first ${deep.length} (WhatsApp now shows those as read)`
+        : 'Could not open any of them to read in full'
   return {
     status: 'ok',
     items,
     detail:
       `${unread.length} unread WhatsApp chat${unread.length === 1 ? '' : 's'} showing. ` +
-      `Opened and read the first ${deep.length} (WhatsApp now shows them as read)` +
+      openedPart +
       (more > 0 ? `; the other ${more} are summarised from their last message only and stay unread.` : '.') +
+      (openFailure
+        ? ` Opening chats failed (${openFailure}), so the unopened ones are shown from the chat-list ` +
+          'preview only — their full contents were NOT read.'
+        : '') +
       ' Read by OCR — wording may be imperfect. Ask about one chat by name to read it in full.'
   }
 }
@@ -280,23 +381,44 @@ async function readWhatsAppInbox(whatsapp: WhatsAppReaders, limit: number): Prom
  * plain API calls this module can make directly, while WhatsApp's read is screen
  * automation that lives in tools.ts.
  */
-export function defaultInboxDeps(whatsapp: WhatsAppReaders): InboxDeps {
+export function defaultInboxDeps(
+  whatsapp: WhatsAppReaders,
+  timeoutOverrides: Partial<WhatsAppTimeouts> = {}
+): InboxDeps {
+  const timeouts: WhatsAppTimeouts = {
+    listMs: WHATSAPP_LIST_TIMEOUT_MS,
+    chatMs: WHATSAPP_CHAT_TIMEOUT_MS,
+    ...timeoutOverrides
+  }
   return {
     whatsapp: async (scope) => {
       // Person-scoped: open that one chat and read it. This is the only path
       // that drives the screen beyond focusing the window, so it is deliberately
       // NOT taken for a whole-inbox summary.
       if (scope.handle) {
-        const lines = whatsapp.readConversation
-          ? (await whatsapp.readConversation(scope.handle)).filter((l) => l.trim())
-          : (await whatsapp.readChat(scope.handle)).recentContext.filter((l) => l.trim())
+        const handle = scope.handle
+        let raw: string[]
+        try {
+          raw = await withTimeout(
+            whatsapp.readConversation
+              ? whatsapp.readConversation(handle)
+              : whatsapp.readChat(handle).then((r) => r.recentContext),
+            timeouts.chatMs,
+            'Reading the WhatsApp chat'
+          )
+        } catch (err) {
+          return { status: 'error', detail: whatsappFailureDetail(err) }
+        }
+        const lines = raw.filter((l) => l.trim())
         if (lines.length === 0) {
+          // Not `ok`: zero items from a person-scoped read reads as "they sent
+          // nothing", and nothing here establishes that.
           return {
-            status: 'ok',
-            items: [],
+            status: 'error',
             detail:
-              `Could not read the WhatsApp chat "${scope.handle}" — it may not exist, WhatsApp may ` +
-              'not be running, or the contact could not be matched unambiguously.'
+              `Could not find or read a WhatsApp chat matching "${handle}" — no chat matched that name ` +
+              'unambiguously, or it showed no readable text. This is NOT evidence they sent nothing; ' +
+              'ask the user for the exact chat name as it appears in WhatsApp.'
           }
         }
         // A summary needs the conversation, not the last few lines of it.
@@ -304,19 +426,29 @@ export function defaultInboxDeps(whatsapp: WhatsAppReaders): InboxDeps {
         return {
           status: 'ok',
           items: lines.slice(-keep).map((line) => ({
-            source: scope.handle as string,
-            from: scope.handle as string,
+            source: handle,
+            from: handle,
             preview: line
           })),
           detail: 'Read by OCR of the open chat — wording may be imperfect.'
         }
       }
 
-      if (whatsapp.chatList) return readWhatsAppInbox(whatsapp, scope.limit)
+      if (whatsapp.chatList) return readWhatsAppInbox(whatsapp, whatsapp.chatList, scope.limit, timeouts)
 
       // Chat-list names are OCR'd display names the SENDER chose — the same
       // sender-name vector the API channels defang (untrustedMessages.ts).
-      const senders = (await whatsapp.unreadSenders()).map(defangIncoming)
+      let senders: string[]
+      try {
+        senders = (
+          await withTimeout(whatsapp.unreadSenders(), timeouts.listMs, 'Reading the WhatsApp chat list')
+        ).map(defangIncoming)
+      } catch (err) {
+        return { status: 'error', detail: whatsappFailureDetail(err) }
+      }
+      // This reader returns [] for "could not read" as well as "nothing unread",
+      // so an empty answer cannot be reported as an empty inbox.
+      if (senders.length === 0) return { status: 'error', detail: WHATSAPP_NO_CHATS_DETAIL }
       return {
         status: 'ok',
         items: senders.slice(0, scope.limit).map((name) => ({
@@ -325,8 +457,8 @@ export function defaultInboxDeps(whatsapp: WhatsAppReaders): InboxDeps {
           preview: WHATSAPP_UNREAD_PREVIEW
         })),
         detail:
-          'WhatsApp reports which chats look unread, not what they say. An empty list can also ' +
-          'mean WhatsApp was not reachable. Ask about a specific person to read their chat.'
+          'WhatsApp reports which chats look unread, not what they say. ' +
+          'Ask about a specific person to read their chat.'
       }
     },
 
@@ -477,10 +609,25 @@ export async function summarizeInbox(
     ? Math.max(1, Math.min(MAX_ITEM_LIMIT, Math.round(rawLimit)))
     : DEFAULT_ITEM_LIMIT
 
-  const requested = parseChannels(args.channels)
+  let contactArg = typeof args.contact === 'string' ? args.contact.trim() : ''
+  let channelsArg: unknown = args.channels
+  // "check my whatsapp" arrives as contact="whatsapp" often enough to matter.
+  // Read as a person, it searched WhatsApp for a chat called "whatsapp" and told
+  // the user that Telegram and Gmail had no handle linked for someone named
+  // "whatsapp" — which the model turned into "summarize_inbox only reads linked
+  // contacts" (live test, packaged build). A channel name is a channel filter.
+  // A saved contact who really is called that still wins.
+  if (contactArg) {
+    const named = channelNamedBy(contactArg)
+    if (named && resolveContact(contactArg).status !== 'resolved') {
+      contactArg = ''
+      if (named !== 'all' && channelsArg == null) channelsArg = [named]
+    }
+  }
+
+  const requested = parseChannels(channelsArg)
   if ('error' in requested) return { ok: false, error: `summarize_inbox: ${requested.error}` }
 
-  const contactArg = typeof args.contact === 'string' ? args.contact.trim() : ''
   let resolved: ResolvedContact | null = null
   if (contactArg) {
     const resolution = resolveContact(contactArg)
@@ -606,6 +753,31 @@ async function readChannel(
   }
 }
 
+/**
+ * The channel a "contact" argument actually names, if it names one: "whatsapp",
+ * "my WhatsApp messages", "telegram chats". 'all' for words that mean the whole
+ * inbox ("everything", "recent activity"). null for anything that could be a
+ * person.
+ */
+export function channelNamedBy(text: string): IdentityChannel | 'all' | null {
+  const t = text
+    .trim()
+    .toLowerCase()
+    // Before the suffix strip, which would otherwise eat the "app" of "whats app".
+    .replace(/\bwhats\s+app\b/g, 'whatsapp')
+    .replace(/^(all my|my|the|all)\s+/, '')
+    .replace(/\s+(messages?|msgs?|chats?|texts?|inbox|account|app|dms?|notifications?)$/, '')
+    .trim()
+  if (/^whats\s?app$/.test(t)) return 'whatsapp'
+  if (t === 'telegram') return 'telegram'
+  if (t === 'slack') return 'slack'
+  if (/^(gmail|e-?mails?|mail)$/.test(t)) return 'gmail'
+  if (/^(inbox|everything|everyone|all|messages?|chats?|recent activit(y|ies)|activit(y|ies)|unread|new|recent)$/.test(t)) {
+    return 'all'
+  }
+  return null
+}
+
 /** Validate the optional channel filter. */
 function parseChannels(
   raw: unknown
@@ -638,9 +810,30 @@ export function renderSummary(summary: InboxSummaryData): string {
   // (untrustedMessages.ts); the markers tell the model where other people's
   // words begin and end. This is the product's flagship read, and it was the
   // one path that reached the model without them.
+  // Failures are restated OUTSIDE the untrusted block, in fixed wording built
+  // only from our own channel labels: a status buried in JSON was not enough —
+  // a failed WhatsApp read with zero items came back to the user as "your inbox
+  // appears to be empty".
+  const warnings: string[] = []
+  for (const report of summary.channels) {
+    if (report.status !== 'error') continue
+    const label = CHANNEL_LABELS[report.channel]
+    warnings.push(
+      `READ FAILED: ${label} could not be read this time (the reason is in its "detail"). Tell the ` +
+        `user plainly that you could not read ${label} and why. Do NOT say their ${label} is empty ` +
+        `or that there is nothing new on it.`
+    )
+  }
+  if (summary.totals.items === 0 && summary.totals.channelsRead === 0) {
+    warnings.push(
+      'NOTHING WAS READ on any channel. Do NOT tell the user their inbox is empty or that they have ' +
+        'no messages: tell them which channels could not be checked and why.'
+    )
+  }
   return [
     'Unified inbox read (structured). Compose the summary from this; do not invent items,',
     'and when a channel status is not "ok", say you could not check it rather than implying silence.',
+    ...warnings,
     wrapUntrustedMessages('the unified inbox', JSON.stringify(summary, null, 2))
   ].join('\n')
 }
@@ -730,15 +923,17 @@ export const inboxToolSchemas: ToolSchema[] = [
     description:
       'Read recent and unread activity across WhatsApp, Telegram, Slack and Gmail at once and return ' +
       'it as structured data for you to summarise. This is THE tool for reading messages: use it for ' +
-      '"read my WhatsApp messages", "summarise my unseen/unread texts", "what\'s my summary", ' +
-      '"catch me up", "anything new", "summarise my chat with <name>" or "is there anything from ' +
-      '<person>". Never use screen control or open_app to read messages. Pass "contact" with the person ' +
-      'or group name to read one chat — on WhatsApp the name as the user wrote it is enough, no saved ' +
-      'contact needed. Pass channels=["whatsapp"] when the user only means WhatsApp. Without "contact" ' +
-      'it lists the unread WhatsApp chats and opens the first 3 to read them. Read-only: it never sends, ' +
+      '"read my WhatsApp messages", "check my WhatsApp", "read recent activity", "summarise my ' +
+      'unseen/unread texts", "what\'s my summary", "catch me up", "anything new", "summarise my chat ' +
+      'with <name>" or "is there anything from <person>". It needs NO linked or saved contacts. Never ' +
+      'use screen control or open_app to read messages. Pass "contact" ONLY with a person or group ' +
+      'name to read one chat — on WhatsApp the name as the user wrote it is enough. When the user means ' +
+      'one app ("check WhatsApp"), pass channels=["whatsapp"] and no contact — an app name is not a ' +
+      'contact. Without "contact" it reads the WhatsApp screen, lists the unread chats and opens the ' +
+      'first 3 to read them. Read-only: it never sends, ' +
       'replies, or drafts. Reading WhatsApp brings its window to the front. Each channel reports its own ' +
-      'status — when a status is not "ok", ' +
-      'tell the user you could not check that channel instead of implying there was nothing there.',
+      'status — when a status is not "ok", tell the user you could not check that channel (and why) ' +
+      'instead of implying there was nothing there.',
     parameters: {
       type: 'object',
       properties: {
