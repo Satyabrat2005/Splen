@@ -171,17 +171,24 @@ function normalizeLang(lang: string | null | undefined): string {
   return code || DEFAULT_OCR_LANG
 }
 
-/** The subset of tesseract.js `recognize` we depend on. */
-type Recognizer = (
-  image: Buffer,
-  lang: string,
-  options: Record<string, unknown>
-) => Promise<{
+/** What one OCR pass returns (the subset of tesseract.js's result we read). */
+interface RecognizeResult {
   data: {
     text?: string
     lines?: Array<{ text: string; bbox: { x0: number; y0: number; x1: number; y1: number } }>
   }
-}>
+}
+
+/**
+ * The subset of tesseract.js `recognize` we depend on. `signal` fires when the
+ * caller has given up (timeout), so the engine can tear its worker down.
+ */
+type Recognizer = (
+  image: Buffer,
+  lang: string,
+  options: Record<string, unknown>,
+  signal?: AbortSignal
+) => Promise<RecognizeResult>
 
 // Test seam: inject a fake recognizer so unit tests never spin up the real OCR
 // engine. `null` restores the lazy-required tesseract.js. Mirrors
@@ -192,11 +199,111 @@ export function setRecognizerForTests(fn: Recognizer | null): void {
   recognizerOverride = fn
 }
 
+/**
+ * Upper bound on one OCR call, start to finish (worker spawn + wasm load +
+ * language load + recognition). A full-screen pass on a slow laptop takes a few
+ * seconds; this only exists so a wedged engine can never hang a caller (the
+ * WhatsApp reader, read_screen, the OS loop) forever.
+ */
+export const OCR_TIMEOUT_MS = 60_000
+let ocrTimeoutMs = OCR_TIMEOUT_MS
+/** Test seam: shorten the OCR timeout. `undefined` restores the default. */
+export function setOcrTimeoutForTests(ms: number | undefined): void {
+  ocrTimeoutMs = ms ?? OCR_TIMEOUT_MS
+}
+
+/** The subset of a tesseract.js worker we use. */
+interface TesseractWorker {
+  recognize: (image: Buffer) => Promise<RecognizeResult>
+  terminate: () => Promise<unknown>
+}
+
+function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(`OCR engine error: ${String(err)}`)
+}
+
+/**
+ * Real engine. Deliberately NOT `Tesseract.recognize()`: when the worker reports
+ * a failure while loading a language or initialising, tesseract.js 5's
+ * `createWorker` (a) never settles the promise it returned — its internal chain
+ * ends in `.catch(() => {})` — and (b) re-throws the error inside the worker's
+ * 'message' listener when no `errorHandler` is set, which surfaces as a process
+ * `uncaughtException`. That is exactly what crash.log showed in the packaged app,
+ * with every OCR caller left awaiting forever. Supplying `errorHandler` stops the
+ * throw and gives us the error to reject with; the job is settled exactly once.
+ */
+function tesseractRecognizer(): Recognizer {
+  const Tesseract = require('tesseract.js') as {
+    createWorker: (
+      langs: string,
+      oem: number,
+      options: Record<string, unknown>
+    ) => Promise<TesseractWorker>
+  }
+  return (image, lang, options, signal) =>
+    new Promise<RecognizeResult>((resolve, reject) => {
+      let settled = false
+      let worker: TesseractWorker | null = null
+      const stop = (w: TesseractWorker | null): void => {
+        if (w) void w.terminate().catch(() => {})
+      }
+      const settle = (fn: () => void): void => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
+        fn()
+        stop(worker)
+      }
+      const onAbort = (): void => settle(() => reject(new Error('OCR aborted')))
+      if (signal?.aborted) return onAbort()
+      signal?.addEventListener('abort', onAbort)
+
+      Tesseract.createWorker(lang, 1 /* LSTM only */, {
+        ...options,
+        errorHandler: (data: unknown) =>
+          settle(() => reject(new Error(`OCR engine error: ${String(data)}`)))
+      })
+        .then(async (w) => {
+          // Gave up (timeout/engine error) before the worker finished starting:
+          // don't leave the late worker running.
+          if (settled) return stop(w)
+          worker = w
+          const result = await w.recognize(image)
+          settle(() => resolve(result))
+        })
+        .catch((err: unknown) => settle(() => reject(toError(err))))
+    })
+}
+
 function getRecognizer(): Recognizer {
-  if (recognizerOverride) return recognizerOverride
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const Tesseract = require('tesseract.js') as any
-  return (image, lang, options) => Tesseract.recognize(image, lang, options)
+  return recognizerOverride ?? tesseractRecognizer()
+}
+
+/**
+ * Run `recognizer` but settle within `ms` no matter what: a recogniser that never
+ * resolves becomes a rejected promise, and the abort signal tells the engine to
+ * tear down its worker.
+ */
+async function recognizeWithTimeout(
+  recognizer: Recognizer,
+  image: Buffer,
+  code: string,
+  options: Record<string, unknown>,
+  ms: number
+): Promise<RecognizeResult> {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      reject(new Error(`OCR timed out after ${Math.round(ms / 1000)} s (language: ${code}).`))
+    }, ms)
+  })
+  try {
+    return await Promise.race([recognizer(image, code, options, controller.signal), timeout])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**
@@ -256,6 +363,22 @@ async function recognize(
   const langPath = resolveLangPath(code)
   const options: Record<string, unknown> = { logger: () => {} }
   if (langPath) {
+    // WHY cachePath + cacheMethod, not just langPath: tesseract.js only treats
+    // `langPath` as a local directory when its worker detects a PLAIN Node
+    // runtime. Inside Electron (is-electron sees process.versions.electron, also
+    // in the worker thread) it treats ANY langPath as a URL and hands it to
+    // node-fetch, which throws "Only absolute URLs are supported" — the packaged
+    // app's crash. Dev only appeared to work because tesseract.js first tries its
+    // cache at `./<code>.traineddata` and the repo root happened to hold a stray
+    // eng.traineddata. The cache read is a plain fs.readFile in every runtime, so
+    // pointing the cache at the bundled directory makes the read local
+    // everywhere. 'readOnly' means tesseract.js never writes or DELETES files
+    // there (it deletes "bad cache" when init fails) and never drops a copy into
+    // the process cwd.
+    options.cachePath = langPath
+    options.cacheMethod = 'readOnly'
+    // Kept as the fallback source: correct under plain Node, and under Electron a
+    // failed cache read becomes a loud rejection rather than a silent CDN fetch.
     options.langPath = langPath
     // The bundled traineddata is uncompressed; without this tesseract.js looks
     // for `<code>.traineddata.gz` and falls through to the CDN when it is absent.
@@ -279,7 +402,7 @@ async function recognize(
     )
   }
 
-  const { data } = await getRecognizer()(pngBuffer, code, options)
+  const { data } = await recognizeWithTimeout(getRecognizer(), pngBuffer, code, options, ocrTimeoutMs)
   return data
 }
 
