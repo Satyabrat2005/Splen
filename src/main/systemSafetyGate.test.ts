@@ -25,7 +25,7 @@
  * attach an attacker's handle to a real contact), and computer_use with an
  * irreversible goal ran unattended under full-auto once the app was granted.
  */
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { readFileSync } from 'node:fs'
@@ -45,6 +45,20 @@ vi.mock('electron', () => ({
 vi.mock('./telemetry/posthog', () => ({ trackEvent: () => {} }))
 
 import { executeTool, DESTRUCTIVE_TOOLS, STATE_CHANGING_TOOLS, toolSchemas } from './tools'
+
+// computer_use / browser_vision_act run on cloud vision, so a local-only build
+// (paid plans and cloud both off) refuses them before any of their own screens.
+// The screens tested here must hold wherever the tools CAN run, so this file
+// runs with the capability on. The local-build refusal is asserted with the
+// flag cleared (see toolTiers.test.ts).
+const savedCloudFlag = process.env.OPENUI_ENABLE_CLOUD
+beforeAll(() => {
+  process.env.OPENUI_ENABLE_CLOUD = '1'
+})
+afterAll(() => {
+  if (savedCloudFlag === undefined) delete process.env.OPENUI_ENABLE_CLOUD
+  else process.env.OPENUI_ENABLE_CLOUD = savedCloudFlag
+})
 
 interface GateCase {
   id: string

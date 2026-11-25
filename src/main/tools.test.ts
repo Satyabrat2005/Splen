@@ -59,6 +59,20 @@ import {
 } from './osConsent'
 import { RECIPIENT_KEYS, missingRecipientError } from './sendGuards'
 
+// computer_use / browser_vision_act run on cloud vision, so a local-only build
+// (paid plans and cloud both off) refuses them before any of their own screens.
+// The screens tested here must hold wherever the tools CAN run, so this file
+// runs with the capability on. The local-build refusal is asserted with the
+// flag cleared (see toolTiers.test.ts and the paid-plans-off case below).
+const savedCloudFlag = process.env.OPENUI_ENABLE_CLOUD
+beforeAll(() => {
+  process.env.OPENUI_ENABLE_CLOUD = '1'
+})
+afterAll(() => {
+  if (savedCloudFlag === undefined) delete process.env.OPENUI_ENABLE_CLOUD
+  else process.env.OPENUI_ENABLE_CLOUD = savedCloudFlag
+})
+
 const IS_WIN = process.platform === 'win32'
 const IS_MAC = process.platform === 'darwin'
 
@@ -436,12 +450,18 @@ describe('browser tools — require an approved connect_browser first', () => {
 
   it('with paid plans off, a screen-control refusal never tells the user to upgrade', async () => {
     delete process.env.OPENUI_ENABLE_PAID_PLANS
-    for (const tool of ['computer_use', 'browser_vision_act']) {
-      const r = await executeTool(tool, { goal: 'x' }, { tier: 'free', bypassHitl: true })
-      expect(r).toMatchObject({ ok: false })
-      expect((r as { tierRequired?: string }).tierRequired).toBeUndefined()
-      expect((r as { error: string }).error).toMatch(/not available in this version/i)
-      expect((r as { error: string }).error).not.toMatch(/upgrade|subscription|pro\b/i)
+    // The local-only build: cloud off too, so the tools are not available at all.
+    delete process.env.OPENUI_ENABLE_CLOUD
+    try {
+      for (const tool of ['computer_use', 'browser_vision_act']) {
+        const r = await executeTool(tool, { goal: 'x' }, { tier: 'free', bypassHitl: true })
+        expect(r).toMatchObject({ ok: false })
+        expect((r as { tierRequired?: string }).tierRequired).toBeUndefined()
+        expect((r as { error: string }).error).toMatch(/not available in this version/i)
+        expect((r as { error: string }).error).not.toMatch(/upgrade|subscription|pro\b/i)
+      }
+    } finally {
+      process.env.OPENUI_ENABLE_CLOUD = '1'
     }
   })
 

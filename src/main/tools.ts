@@ -20,7 +20,12 @@
  * installed. A missing or unsupported package surfaces as a friendly
  * ToolResult error instead of crashing the agent loop.
  */
-import { TIER_TOOL_REQUIREMENTS, toolAllowedForTier, type Tier } from './toolTiers'
+import {
+  TIER_TOOL_REQUIREMENTS,
+  toolAllowedForTier,
+  toolCapabilityAvailable,
+  type Tier
+} from './toolTiers'
 import { arePaidPlansEnabled } from './stripe/pricing'
 import { execFile, spawn } from 'node:child_process'
 import { CODING_DISABLED_MESSAGE, isCodingEnabled, isCodingTool } from './capabilities'
@@ -3747,12 +3752,16 @@ async function read_screen(
     // so the user understands the coarser result is a free-tier limit, not a
     // bug. The renderer (LocalAIStatus) shows a dismissible one-line hint.
     notifyOcrFallback()
+    // The upgrade note only exists while there is something to upgrade to. With
+    // paid plans off it told the model its plan lacked a feature, and the model
+    // repeated that to the user as a plan limitation in a build with no plans.
+    const upgradeNote = arePaidPlansEnabled()
+      ? `\n\nNote: For precise UI-element coordinates, screen analysis with Claude Vision ` +
+        `requires a Pro subscription. Consider recommending an upgrade if OCR is insufficient.`
+      : ''
     return {
       ok: true,
-      output:
-        `Screen OCR text:\n${defangPageText(text)}\n\n` +
-        `Note: For precise UI-element coordinates, screen analysis with Claude Vision ` +
-        `requires a Pro subscription. Consider recommending an upgrade if OCR is insufficient.`
+      output: `Screen OCR text:\n${defangPageText(text)}${upgradeNote}`
     }
   } catch (err) {
     return {
@@ -6936,8 +6945,8 @@ export const toolSchemas: ToolSchema[] = [
     name: 'read_screen',
     description:
       'Capture the primary display as a PNG and analyse its contents. ' +
-      'On pro/enterprise tiers, sends the image to Claude Vision which returns a description of every visible UI element with its approximate X,Y coordinates. ' +
-      'On the free tier, runs Tesseract OCR locally and returns the extracted text. ' +
+      'Where cloud vision is enabled, sends the image to Claude Vision which returns a description of every visible UI element with its approximate X,Y coordinates. ' +
+      'Otherwise runs Tesseract OCR locally and returns the extracted text. ' +
       'Call this before move_mouse()/left_click() when the target element has no automation API ' +
       '(e.g. browser tabs, VS Code extension panels, web apps). ' +
       'macOS requires Screen Recording permission in System Settings → Privacy & Security.',
@@ -6949,7 +6958,7 @@ export const toolSchemas: ToolSchema[] = [
       'GENERALISED visual fallback: run a screenshot → decide → act loop to accomplish a goal in ANY app or website that has no dedicated tool. ' +
       'It repeatedly captures the screen, asks a vision model for the next click/type, and executes it — you do NOT hand-drive read_screen/move_mouse/left_click for these. ' +
       'Use this ONLY when no purpose-built tool fits: prefer open_app, browser_* , control_calendar, and the github/figma tools when they cover the task (they are faster and more reliable). ' +
-      'Requires a Pro or Enterprise subscription (uses cloud vision).',
+      'Uses cloud vision: each step sends a screenshot to the vision model.',
     parameters: {
       type: 'object',
       properties: {
@@ -7027,7 +7036,7 @@ export const toolSchemas: ToolSchema[] = [
       'current page until a goal is met. Use it when CSS selectors are unreliable (canvas editors, messy SPAs, ' +
       'cookie-wall overlays, complex upload dialogs) — try browser_click/browser_fill_input FIRST; they are faster. ' +
       'Sensitive steps (payments, passwords, account changes, sending messages) always pause for the user’s confirmation. ' +
-      'Requires a Pro or Enterprise subscription (uses cloud vision).',
+      'Uses cloud vision: each step sends a screenshot to the vision model.',
     parameters: {
       type: 'object',
       properties: {
@@ -7211,7 +7220,7 @@ export const toolSchemas: ToolSchema[] = [
     description:
       'Research a topic on the open web and return a consolidated, cited set of source excerpts. ' +
       'Call connect_browser first. This runs a search, opens the top results in the connected browser, ' +
-      'and reads each page — no API key or Pro subscription needed. It is READ-ONLY: it never clicks, ' +
+      'and reads each page — no API key needed. It is READ-ONLY: it never clicks, ' +
       'types, or submits anything, so use it for gathering facts, comparing sources, and answering ' +
       '"look this up / research / find out about…" questions. Prefer it over browser_navigate + ' +
       'browser_extract_text when you need to read SEVERAL sources. After it returns, write the answer ' +
@@ -7682,23 +7691,26 @@ export async function executeTool(
     return { ok: false, error: CODING_DISABLED_MESSAGE }
   }
 
-  // Tier gate FIRST: if the tool is out of the caller's tier, deny it up front
+  // Build capability gate, also before approval: the screen-control loops run on
+  // the cloud vision service, which a local-only build (paid plans and cloud both
+  // off) does not use. The answer is the same for every account and never names
+  // a plan — see toolTiers.ts for why this is not a tier question.
+  if (!toolCapabilityAvailable(name)) {
+    return {
+      ok: false,
+      error:
+        `"${name}" (screen control) is not available in this version of OpenUI yet. ` +
+        `Use the app's dedicated tools instead, or tell the user it can't be done here yet.`
+    }
+  }
+
+  // Tier gate next: if the tool is out of the caller's tier, deny it up front
   // rather than prompting the user to approve an action they cannot actually run
   // (e.g. a free user should be told computer_use needs Pro, not asked to Allow
-  // it and only then be refused). This runs before the HITL gate below.
+  // it and only then be refused). This runs before the HITL gate below. With
+  // paid plans off toolAllowedForTier is always true, so no plan refuses a tool.
   const requiredTier = TIER_TOOL_REQUIREMENTS[name]
   if (requiredTier && !toolAllowedForTier(name, context.tier)) {
-    // With paid plans switched off there is nothing to upgrade to, so the
-    // refusal says the feature is not available yet instead of selling Pro.
-    // These tools need the cloud vision service, which this build does not run.
-    if (!arePaidPlansEnabled()) {
-      return {
-        ok: false,
-        error:
-          `"${name}" (screen control) is not available in this version of OpenUI yet. ` +
-          `Use the app's dedicated tools instead, or tell the user it can't be done here yet.`
-      }
-    }
     return {
       ok: false,
       tierRequired: requiredTier,

@@ -13,7 +13,7 @@
  * These numbers are the before/after evidence for the prompt-shrink work — see
  * toolGroups.ts for why the schema payload is trimmed per turn at all.
  */
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { homedir } from 'node:os'
 
 vi.mock('electron', () => ({
@@ -261,9 +261,16 @@ describe('retargetToolSection — the refined-prompt path', () => {
 
 // A free user was offered computer_use (Pro-only) on every turn, reached for it
 // on WhatsApp requests, and hit the refusal instead of the WhatsApp tools beside
-// it. With the caller's tier, the prompt only offers what that tier can run.
-describe('tier-filtered prompt', () => {
+// it. With paid plans ON, the prompt only offers what the caller's tier can run.
+// (Paid plans OFF — the launch default — is covered in toolTiers.test.ts.)
+describe('tier-filtered prompt (paid plans on)', () => {
   const groups = selectToolGroups('send a message to Ashu on whatsapp')
+  beforeEach(() => {
+    process.env.OPENUI_ENABLE_PAID_PLANS = '1'
+  })
+  afterEach(() => {
+    delete process.env.OPENUI_ENABLE_PAID_PLANS
+  })
 
   it('a free user is not offered the Pro-only screen-control tools', () => {
     const free = buildDefaultSystemPrompt(groups, 'free')
