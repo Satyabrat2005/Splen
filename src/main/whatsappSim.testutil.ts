@@ -44,6 +44,12 @@ export class SimulatedWhatsApp implements WhatsAppDriver {
   uiaFocus = false
   /** Focusing the message box through UI Automation works. */
   composerFocusWorks = true
+  /** Typed text is lost even though the message box has focus (measured on 2.2646). */
+  typingLost = false
+  /** UI Automation reports focus inside the web view as a plain pane (measured on 2.2646). */
+  focusReadsAsPane = false
+  /** The probe can read the message box's own text (UIA3 composerValue). */
+  composerValueReadable = false
 
   focus: Focus = 'none'
   query = ''
@@ -66,10 +72,13 @@ export class SimulatedWhatsApp implements WhatsAppDriver {
     return this.pinnedTop ? [this.pinnedTop, ...hits.filter((h) => h !== this.pinnedTop)] : hits
   }
 
+  /** Text already sitting in a chat's message box when it opens (a draft). */
+  draft = ''
+
   private open(name: string): void {
     this.openChat = name
     this.focus = 'composer'
-    this.composer = ''
+    this.composer = this.draft
   }
 
   async focusApp(): Promise<void> {
@@ -127,14 +136,16 @@ export class SimulatedWhatsApp implements WhatsAppDriver {
     this.log.push(`type:${text}`)
     if (this.focusStolen) return
     if (this.focus === 'search') this.query += text
-    else if (this.focus === 'composer') this.composer += text
+    else if (this.focus === 'composer' && !this.typingLost) this.composer += text
   }
 
   async probe(): Promise<WhatsAppUiProbe | null> {
     this.log.push('probe')
     if (!this.uia) return null
     const focused =
-      this.focus === 'search'
+      this.focusReadsAsPane && this.focus === 'composer'
+        ? { name: '', controlType: 'ControlType.Pane', automationId: '', className: '', value: null }
+        : this.focus === 'search'
         ? { name: 'Search input textbox', controlType: 'ControlType.Edit', automationId: '', className: '', value: this.query }
         : this.focus === 'composer'
           ? { name: 'Type a message', controlType: 'ControlType.Edit', automationId: '', className: '', value: this.composer }
@@ -145,7 +156,8 @@ export class SimulatedWhatsApp implements WhatsAppDriver {
       windowFound: true,
       focusInWindow: !this.focusStolen,
       focused,
-      header: this.openChat ? [this.openChat, 'click here for contact info', 'Video call', 'Search', 'Menu'] : []
+      header: this.openChat ? [this.openChat, 'click here for contact info', 'Video call', 'Search', 'Menu'] : [],
+      ...(this.composerValueReadable ? { composerValue: this.openChat ? this.composer : null } : {})
     }
   }
 

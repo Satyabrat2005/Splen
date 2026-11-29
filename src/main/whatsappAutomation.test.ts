@@ -287,6 +287,66 @@ describe('sendWhatsAppMessage — focus the message box before typing (WhatsApp 
     expect(wa.log.filter((l) => l === 'press:Enter')).toEqual([])
   })
 
+  // The exact behaviour measured on the owner's WhatsApp 2.2646: after the click
+  // into the message box, focus reads as a pane, but the box's text is readable.
+  it('on 2.2646 (focus reads as a pane) sends once the box is seen holding the text', async () => {
+    const wa = wa2646()
+    wa.uiaFocus = true
+    wa.focusReadsAsPane = true
+    wa.composerValueReadable = true
+    const r = await sendWhatsAppMessage(wa, 'Mom', 'running late', T)
+    expect(r).toMatchObject({ status: 'sent', confirmed: true })
+    expect(wa.sent).toEqual([{ to: 'Mom', text: 'running late' }])
+  })
+
+  it('on 2.2646, lost keystrokes are caught from the box text: no Enter, not "sent"', async () => {
+    const wa = wa2646()
+    wa.uiaFocus = true
+    wa.focusReadsAsPane = true
+    wa.composerValueReadable = true
+    wa.typingLost = true
+    const r = await sendWhatsAppMessage(wa, 'Mom', 'running late', T)
+    expect(r).toMatchObject({ status: 'not_sent' })
+    expect(wa.log.filter((l) => l === 'press:Enter')).toEqual([])
+  })
+
+  it('on 2.2646, a send whose text stays in the box is reported not sent', async () => {
+    const wa = wa2646()
+    wa.uiaFocus = true
+    wa.focusReadsAsPane = true
+    wa.composerValueReadable = true
+    wa.enterSends = false
+    const r = await sendWhatsAppMessage(wa, 'Mom', 'running late', T)
+    expect(r).toMatchObject({ status: 'not_sent' })
+    expect(wa.sent).toEqual([])
+  })
+
+  it('leaves an existing draft alone instead of sending it along', async () => {
+    const wa = wa2646()
+    wa.uiaFocus = true
+    wa.focusReadsAsPane = true
+    wa.composerValueReadable = true
+    wa.draft = 'half-written note to mom'
+    const r = await sendWhatsAppMessage(wa, 'Mom', 'running late', T)
+    expect(r).toMatchObject({ status: 'not_sent' })
+    if (r.status === 'not_sent') expect(r.reason).toMatch(/draft/)
+    expect(wa.composer).toBe('half-written note to mom')
+    expect(wa.sent).toEqual([])
+  })
+
+  it('never claims "sent" when the typed text did not reach the message box', async () => {
+    // Real device, 29 Nov: focus was set, the keys went nowhere, Enter hit an
+    // empty box and the old flow returned { status: 'sent' }.
+    const wa = wa2646()
+    wa.uiaFocus = true
+    wa.typingLost = true
+    const r = await sendWhatsAppMessage(wa, 'Mom', 'running late', T)
+    expect(r).toMatchObject({ status: 'not_sent' })
+    if (r.status === 'not_sent') expect(r.reason).toMatch(/did not reach the message box/)
+    expect(wa.log.filter((l) => l === 'press:Enter')).toEqual([])
+    expect(wa.sent).toEqual([])
+  })
+
   it('types and sends nothing when the message box cannot be focused', async () => {
     const wa = wa2646()
     wa.uiaFocus = true

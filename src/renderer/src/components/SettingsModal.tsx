@@ -186,6 +186,10 @@ export default function SettingsModal({
   const [slackToken, setSlackToken] = useState('')
   const [slackStored, setSlackStored] = useState('')
   const [slackSaved, setSlackSaved] = useState(false)
+  // What Slack confirmed for the pasted token (verifySlackToken), or its error.
+  const [slackWho, setSlackWho] = useState<string | null>(null)
+  const [slackError, setSlackError] = useState<string | null>(null)
+  const [slackBusy, setSlackBusy] = useState(false)
   // Cloud AI (bring-your-own-key): an Anthropic key plus an explicit routing
   // toggle. BOTH are required before any turn leaves the machine — the key is
   // capability, the toggle is intent (see shouldRouteToCloud in models.ts).
@@ -537,14 +541,25 @@ export default function SettingsModal({
   }
 
   const saveSlackToken = (): void => {
+    const token = slackToken.trim()
+    if (!token || token === slackStored || slackBusy) return
+    setSlackBusy(true)
+    setSlackError(null)
     void window.openui
-      .setSetting('slack_token', slackToken.trim())
-      .then(() => {
-        setSlackStored(slackToken.trim())
-        setSlackSaved(true)
-        window.setTimeout(() => setSlackSaved(false), 1500)
+      .slackConnect(token)
+      .then((result) => {
+        if (result.ok) {
+          setSlackStored(token)
+          setSlackWho(`${result.team} as ${result.user}`)
+          setSlackSaved(true)
+          window.setTimeout(() => setSlackSaved(false), 1500)
+        } else {
+          setSlackWho(null)
+          setSlackError(result.error)
+        }
       })
-      .catch(() => {})
+      .catch(() => setSlackError('Could not check the token. Try again.'))
+      .finally(() => setSlackBusy(false))
   }
 
   // Persist a whole WhatsApp auto-reply config change (the main process
@@ -764,6 +779,8 @@ export default function SettingsModal({
         removeKeys(['slack_token'], () => {
           setSlackStored('')
           setSlackToken('')
+          setSlackWho(null)
+          setSlackError(null)
         })
     },
     gcalClientId.trim() && {
@@ -1145,7 +1162,7 @@ export default function SettingsModal({
                         name="Slack"
                         sub="Read, search and send messages"
                         Icon={Hash}
-                        status={slackStored ? 'Token saved' : 'Not connected'}
+                        status={slackBusy ? 'Checking…' : slackWho ? `Connected to ${slackWho}` : slackStored ? 'Token saved' : 'Not connected'}
                         ok={Boolean(slackStored)}
                         open={openChannel === 'slack'}
                         onToggle={() => toggleChannel('slack')}
@@ -1162,11 +1179,15 @@ export default function SettingsModal({
                           value={slackToken}
                           onChange={(e) => setSlackToken(e.target.value)}
                           onBlur={saveSlackToken}
+                          onKeyDown={(e) => { if (e.key === 'Enter') saveSlackToken() }}
                           placeholder="xoxb-…"
                           aria-label="Slack token"
                           autoComplete="off"
                           spellCheck={false}
                         />
+                        {slackError && (
+                          <p className="ou-set-error" role="alert">{slackError}</p>
+                        )}
                       </ChannelRow>
                     </div>
                   </Group>

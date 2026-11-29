@@ -55,6 +55,7 @@ import {
   setNativeInputLoaderForTests,
   parseWhatsAppUiProbe,
   parseWaFocusResult,
+  parseWaReadResult,
   WA_UIA_PROBE_SCRIPT_FOR_TESTS,
   parseWaRowsResult,
   WA_UIA_ROWS_SCRIPT_FOR_TESTS
@@ -1528,6 +1529,19 @@ describe('parseWaFocusResult', () => {
     expect(parseWaFocusResult(JSON.stringify({ status: 'no_window', windowFound: false }))).toBeNull()
     expect(parseWaFocusResult('not json')).toBeNull()
     expect(parseWaFocusResult('[]')).toBeNull()
+  })
+})
+
+describe('parseWaReadResult', () => {
+  it('returns the messages oldest first, or null so the caller falls back to OCR', () => {
+    expect(parseWaReadResult(JSON.stringify({ status: 'read', messages: ['[21:03] hi', '[21:04] call me'] }))).toEqual([
+      '[21:03] hi',
+      '[21:04] call me'
+    ])
+    expect(parseWaReadResult(JSON.stringify({ status: 'read', messages: '[21:03] hi' }))).toEqual(['[21:03] hi'])
+    expect(parseWaReadResult(JSON.stringify({ status: 'read', messages: [] }))).toBeNull()
+    expect(parseWaReadResult(JSON.stringify({ status: 'no_chat' }))).toBeNull()
+    expect(parseWaReadResult('not json')).toBeNull()
   })
 })
 

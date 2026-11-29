@@ -29,6 +29,7 @@
  *           point. Verified on the owner's machine: InvokePattern returns success
  *           on a row but opens nothing, while the click opens the chat.
  *   focus — put keyboard focus in the open chat's message box and check it.
+ *   read  — the open chat's visible messages as text (raw view), oldest first.
  *   diag  — reader timings and counts for the smoke test (no names).
  *
  * SPEED. Rows are read inside the chat list only: FindFirst stops at the first
@@ -139,6 +140,35 @@ namespace OpenUiWa3 {
     [DllImport("user32.dll")] static extern bool GetCursorPos(out UPoint p);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, uint data, IntPtr extra);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder name, int max);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [StructLayout(LayoutKind.Sequential)] struct WRect { public int L, T, R, B; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out WRect r);
+
+    /**
+     * Is window w (the foreground window, or the one under a point) WhatsApp?
+     * Measured on 2.2646: once keyboard focus is inside the web content (after
+     * focusing the message box), the foreground window is the WebView2 host
+     * (msedgewebview2, class Chrome_WidgetWin_1), a separate top-level window
+     * that is neither WhatsApp's main window nor owned by it. Comparing only
+     * against the main window read that as "another window has focus".
+     */
+    static bool IsWhatsApp(IntPtr w, IntPtr hwnd) {
+      if (w == IntPtr.Zero) return false;
+      if (w == hwnd || GetAncestor(w, 2) == hwnd || GetAncestor(w, 3) == hwnd) return true;
+      try {
+        var cls = new StringBuilder(64);
+        GetClassName(w, cls, 64);
+        if (cls.ToString() != "Chrome_WidgetWin_1") return false;
+        uint pid;
+        GetWindowThreadProcessId(w, out pid);
+        if (System.Diagnostics.Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant() != "msedgewebview2") return false;
+        WRect a, b;
+        if (!GetWindowRect(w, out a) || !GetWindowRect(hwnd, out b)) return false;
+        // The web view sits inside WhatsApp's window (a few px of frame slack).
+        return a.L >= b.L - 8 && a.T >= b.T - 8 && a.R <= b.R + 8 && a.B <= b.B + 8;
+      } catch { return false; }
+    }
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
@@ -347,7 +377,7 @@ namespace OpenUiWa3 {
       double[] w = RectOf(win.GetCurrentPropertyValue(RECT));
       var sb = new StringBuilder("{");
       sb.Append(Q("windowFound") + ":true,");
-      sb.Append(Q("focusInWindow") + ":" + (GetForegroundWindow() == hwnd ? "true" : "false") + ",");
+      sb.Append(Q("focusInWindow") + ":" + (IsWhatsApp(GetForegroundWindow(), hwnd) ? "true" : "false") + ",");
       sb.Append(Q("focused") + ":");
       try {
         IEl f = uia.GetFocusedElement();
@@ -371,6 +401,12 @@ namespace OpenUiWa3 {
         }
       }
       sb.Append("," + Q("chatOpen") + ":" + (composer != null ? "true" : "false"));
+      // The message box's own text, read from the box (not from focus): after a
+      // click into the web view, focus reads as WhatsApp's outer pane, so this
+      // is how the send flow knows the typed text really is in the box.
+      string boxText = null;
+      if (composer != null) { try { boxText = composer.GetCurrentPropertyValue(VALUE) as string; } catch { boxText = null; } }
+      sb.Append("," + Q("composerValue") + ":" + (boxText == null ? "null" : Q(boxText)));
       sb.Append("," + Q("header") + ":[");
       for (int i = 0; i < header.Count; i++) { if (i > 0) sb.Append(","); sb.Append(Q(header[i])); }
       sb.Append("]}");
@@ -426,13 +462,38 @@ namespace OpenUiWa3 {
       IEl win = uia.ElementFromHandle(hwnd);
       double[] w = RectOf(win.GetCurrentPropertyValue(RECT));
       if (w == null) return "{" + Q("status") + ":" + Q("no_window") + "}";
-      if (GetForegroundWindow() != hwnd) return "{" + Q("status") + ":" + Q("covered") + "}";
+      if (!IsWhatsApp(GetForegroundWindow(), hwnd)) return "{" + Q("status") + ":" + Q("covered") + "}";
       var header = new List<string>();
       IEl composer = null;
       try { OpenChat(uia, win, w, header, out composer); } catch { composer = null; }
       if (composer == null) return "{" + Q("status") + ":" + Q("no_composer") + "}";
-      try { composer.SetFocus(); } catch { }
-      System.Threading.Thread.Sleep(150);
+      // A real click on the message box. Measured on 2.2646: UI Automation's
+      // SetFocus reports success, but keys typed afterwards never reach the box
+      // (the web view host takes the foreground without keyboard input). A
+      // click gives focus the way a person does. Same guards as Act: WhatsApp
+      // in front and under the point; SetFocus only as a fallback.
+      double[] cr0 = RectOf(composer.GetCurrentPropertyValue(RECT));
+      bool clicked = false;
+      if (cr0 != null && cr0[2] > 4 && cr0[3] > 4) {
+        UPoint c; c.x = (int)(cr0[0] + Math.Min(40, cr0[2] / 2)); c.y = (int)(cr0[1] + cr0[3] / 2);
+        if (IsWhatsApp(WindowFromPoint(c), hwnd)) {
+          UPoint before;
+          bool had = GetCursorPos(out before);
+          SetCursorPos(c.x, c.y);
+          System.Threading.Thread.Sleep(60);
+          mouse_event(2, 0, 0, 0, IntPtr.Zero);
+          mouse_event(4, 0, 0, 0, IntPtr.Zero);
+          System.Threading.Thread.Sleep(60);
+          if (had) SetCursorPos(before.x, before.y);
+          clicked = true;
+        }
+      }
+      if (!clicked) { try { composer.SetFocus(); } catch { } }
+      System.Threading.Thread.Sleep(200);
+      // A click into the web view cannot be confirmed through focus (it reads
+      // as the outer pane, measured), so a guarded click on the box counts as
+      // focused; the send flow then checks the box's text before Enter.
+      if (clicked) return "{" + Q("status") + ":" + Q("focused") + "}";
       bool ok = false;
       try {
         IEl f = uia.GetFocusedElement();
@@ -443,6 +504,95 @@ namespace OpenUiWa3 {
           && Math.Abs(fr[0] - cr[0]) < 2 && Math.Abs(fr[1] - cr[1]) < 2;
       } catch { ok = false; }
       return "{" + Q("status") + ":" + Q(ok ? "focused" : "not_focused") + "}";
+    }
+
+    /** "9:05", "21:04", "9:05 PM": a message time stamp. */
+    static bool IsClock(string s) {
+      string t = s.Trim();
+      if (t.EndsWith(" AM") || t.EndsWith(" PM") || t.EndsWith(" am") || t.EndsWith(" pm")) t = t.Substring(0, t.Length - 3);
+      int colon = t.IndexOf(':');
+      if (colon < 1 || colon > 2 || t.Length != colon + 3) return false;
+      for (int i = 0; i < t.Length; i++) if (i != colon && (t[i] < '0' || t[i] > '9')) return false;
+      return true;
+    }
+
+    /**
+     * The open chat's visible messages as text, oldest first. Measured on
+     * 2.2646: each message is a DataItem in the message pane (the tall pane
+     * beside the chat list, between header and footer); its text is NOT in the
+     * control view (names are empty there) but each message's text is a Text
+     * element in the RAW view. Time stamps are buttons named like "21:04".
+     * About 0.1 s; replaces screenshot + OCR when it works.
+     */
+    public static string Read(IntPtr hwnd) {
+      Dpi();
+      IUia uia = NewUia();
+      IEl win = uia.ElementFromHandle(hwnd);
+      double[] w = RectOf(win.GetCurrentPropertyValue(RECT));
+      if (w == null) return "{" + Q("status") + ":" + Q("no_window") + "}";
+      IEl grid = win.FindFirst(4, uia.CreatePropertyCondition(TYPE, DATAGRID));
+      if (grid == null) return "{" + Q("status") + ":" + Q("no_chat") + "}";
+      double[] g = RectOf(grid.GetCurrentPropertyValue(RECT));
+      double right = g[0] + g[2] - 5;
+      IntPtr cp = uia.get_ControlViewWalker();
+      IWalk walk = (IWalk)Marshal.GetObjectForIUnknown(cp);
+      Marshal.Release(cp);
+      IntPtr rp = uia.get_RawViewWalker();
+      IWalk raw = (IWalk)Marshal.GetObjectForIUnknown(rp);
+      Marshal.Release(rp);
+      IEl pane = null;
+      IEl cur = grid;
+      for (int level = 0; level < 6 && pane == null; level++) {
+        IEl parent = walk.GetParentElement(cur);
+        if (parent == null) break;
+        double best = 0;
+        for (IEl s = walk.GetFirstChildElement(parent); s != null; s = walk.GetNextSiblingElement(s)) {
+          double[] r = RectOf(s.GetCurrentPropertyValue(RECT));
+          if (r == null || r[0] < right || r[2] < 150) continue;
+          if (r[3] > 200 && r[3] > best) { pane = s; best = r[3]; }
+        }
+        cur = parent;
+      }
+      if (pane == null) return "{" + Q("status") + ":" + Q("no_chat") + "}";
+      IArr rows = pane.FindAll(4, uia.CreatePropertyCondition(TYPE, DATAITEM));
+      var items = new List<KeyValuePair<double, string>>();
+      for (int i = 0; i < rows.get_Length(); i++) {
+        IEl row = rows.GetElement(i);
+        double[] rr = RectOf(row.GetCurrentPropertyValue(RECT));
+        var text = new StringBuilder();
+        string time = "";
+        var stack = new Stack<IEl>();
+        stack.Push(row);
+        int seen = 0;
+        while (stack.Count > 0 && seen < 300) {
+          IEl el = stack.Pop();
+          seen++;
+          object t = null;
+          try { t = el.GetCurrentPropertyValue(TYPE); } catch { }
+          string nm = NameOf(el);
+          if (nm.Length > 0 && t is int) {
+            int ti = (int)t;
+            if (ti == TEXT && time.Length == 0 && IsClock(nm)) time = nm;
+            else if (ti == TEXT) { if (text.Length > 0) text.Append(" "); text.Append(nm); }
+            else if (ti == BUTTON && time.Length == 0 && nm.Length <= 8 && nm.IndexOf(':') > 0) time = nm;
+          }
+          // Children pushed in reverse so they pop in reading order.
+          var kids = new List<IEl>();
+          for (IEl c = raw.GetFirstChildElement(el); c != null; c = raw.GetNextSiblingElement(c)) kids.Add(c);
+          for (int k = kids.Count - 1; k >= 0; k--) stack.Push(kids[k]);
+        }
+        if (text.Length == 0) continue;
+        // WhatsApp's own notices ("Messages ... are end-to-end encrypted ...").
+        if (text.ToString().IndexOf("end-to-end encrypted", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+        string line = time.Length > 0 ? "[" + time + "] " + text.ToString() : text.ToString();
+        items.Add(new KeyValuePair<double, string>(rr == null ? i : rr[1], line));
+      }
+      items.Sort((a, b) => a.Key.CompareTo(b.Key));
+      var sb = new StringBuilder("{" + Q("status") + ":" + Q("read") + "," + Q("messages") + ":[");
+      int start = Math.Max(0, items.Count - 60);
+      for (int i = start; i < items.Count; i++) { if (i > start) sb.Append(","); sb.Append(Q(items[i].Value)); }
+      sb.Append("]}");
+      return sb.ToString();
     }
 
     public static string Act(IntPtr hwnd, int index, string expect) {
@@ -463,7 +613,7 @@ namespace OpenUiWa3 {
       // only when WhatsApp is in front AND is the window under that exact point,
       // so a covering window is never clicked. The cursor is put back afterwards.
       if (inWindow) {
-        if (GetForegroundWindow() != hwnd || GetAncestor(WindowFromPoint(c), 2) != hwnd) {
+        if (!IsWhatsApp(GetForegroundWindow(), hwnd) || !IsWhatsApp(WindowFromPoint(c), hwnd)) {
           return "{" + Q("status") + ":" + Q("covered") + "}";
         }
         UPoint before;
@@ -520,6 +670,7 @@ switch ($env:OPENUI_WA_MODE) {
   'diag' { [OpenUiWa3.Wa]::Diag($h) }
   'act' { [OpenUiWa3.Wa]::Act($h, [int]$env:OPENUI_WA_INDEX, [string]$env:OPENUI_WA_EXPECT) }
   'focus' { [OpenUiWa3.Wa]::Focus($h) }
+  'read' { [OpenUiWa3.Wa]::Read($h) }
   default { [OpenUiWa3.Wa]::List($h) }
 }
 `.trim()
@@ -536,6 +687,6 @@ export function ensureUia3Source(dir: string = tmpdir()): string {
 }
 
 /** Env for one run of WA_UIA3_SCRIPT. */
-export function uia3Env(mode: 'probe' | 'list' | 'act' | 'diag' | 'focus', extra: Record<string, string> = {}): Record<string, string> {
+export function uia3Env(mode: 'probe' | 'list' | 'act' | 'diag' | 'focus' | 'read', extra: Record<string, string> = {}): Record<string, string> {
   return { OPENUI_WA_MODE: mode, OPENUI_WA_TAG: WA_UIA3_TAG, OPENUI_WA_CS: ensureUia3Source(), ...extra }
 }

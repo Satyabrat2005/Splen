@@ -61,6 +61,12 @@ export interface WhatsAppUiProbe {
   focused: WhatsAppFocusInfo | null
   /** Text names found in the open chat's header strip. */
   header: string[]
+  /**
+   * The open chat's message-box text, read from the box itself; null/absent
+   * when it could not be read. On WhatsApp 2.2646 this is the only reliable
+   * sign that typed text arrived: focus inside the web view reads as a pane.
+   */
+  composerValue?: string | null
 }
 
 export interface WhatsAppDriver {
@@ -529,6 +535,20 @@ export async function sendWhatsAppMessage(
       }
     }
   }
+  // A draft already in the box would be sent along with our text. Leave it
+  // alone and say so (only when the box's text can be read).
+  try {
+    const pre = await driver.probe()
+    if (typeof pre?.composerValue === 'string' && pre.composerValue.replace(/[\s\u200b-\u200d\ufeff]+/g, '') !== '') {
+      return {
+        status: 'not_sent',
+        open,
+        reason: 'the message box already has a draft in it, so I left it untouched and sent nothing'
+      }
+    }
+  } catch {
+    /* unreadable: carry on, the pre-Enter check still guards the send */
+  }
   const lines = message.replace(/\r\n/g, '\n').split('\n')
   for (let i = 0; i < lines.length; i++) {
     if (i > 0) await driver.press('Shift+Enter')
@@ -556,17 +576,37 @@ export async function sendWhatsAppMessage(
       reason: 'the text went into WhatsApp’s search box instead of the message box, so I cleared it and sent nothing'
     }
   }
+  // The keys can be lost even with the message box focused (measured on
+  // WhatsApp 2.2646: focus set, typing went nowhere, an empty box got Enter,
+  // and the flow reported "sent"). The box's own text is the best evidence;
+  // the focused element's text is next. Readable and not holding the message
+  // means nothing would be sent: say so instead of pressing Enter.
+  const boxText =
+    typeof before?.composerValue === 'string'
+      ? before.composerValue
+      : beforeFocus === 'composer' && typeof before?.focused?.value === 'string'
+        ? before.focused.value
+        : null
+  const textInBox = boxText !== null && composerStillHolds(boxText, message)
+  if (boxText !== null && !textInBox) {
+    return {
+      status: 'not_sent',
+      open,
+      reason: 'the text did not reach the message box, so I did not press Enter'
+    }
+  }
   // Focus on something that is not a text box (a pane, a button) means the text
   // is not in the message box: pressing Enter would send nothing and we would
   // wrongly report "sent", or Enter would activate whatever has focus. And when
   // the message box was focused on purpose, an unreadable focus is no better.
-  if (beforeFocus === 'other' || (composerFocused === true && beforeFocus === 'unknown')) {
+  if (!textInBox && (beforeFocus === 'other' || (composerFocused === true && beforeFocus === 'unknown'))) {
     return {
       status: 'not_sent',
       open,
       reason: 'the cursor left the message box while I was typing, so I did not press Enter'
     }
   }
+  // Another window has the keyboard: Enter would go there, whatever the box holds.
   if (beforeFocus === 'outside') {
     return {
       status: 'not_sent',
@@ -586,7 +626,13 @@ export async function sendWhatsAppMessage(
   } catch {
     after = null
   }
-  if (classifyFocus(after) === 'composer' && composerStillHolds(after?.focused?.value ?? null, message)) {
+  // Still in the box after Enter = not sent. The box's own text first (2.2646),
+  // else the focused message box's text.
+  const stillInBox = (p: WhatsAppUiProbe | null): boolean =>
+    typeof p?.composerValue === 'string'
+      ? composerStillHolds(p.composerValue, message)
+      : classifyFocus(p) === 'composer' && composerStillHolds(p?.focused?.value ?? null, message)
+  if (stillInBox(after)) {
     // Give a slow window one more beat before calling it unsent.
     await driver.wait(1000)
     try {
@@ -594,7 +640,7 @@ export async function sendWhatsAppMessage(
     } catch {
       after = null
     }
-    if (classifyFocus(after) === 'composer' && composerStillHolds(after?.focused?.value ?? null, message)) {
+    if (stillInBox(after)) {
       return {
         status: 'not_sent',
         open,
@@ -602,10 +648,11 @@ export async function sendWhatsAppMessage(
       }
     }
   }
+  // Confirmed: the right chat, the text was seen in the box before Enter (or
+  // the focused box was readable after it) and it has left the box.
   const confirmed =
     open.confidence !== 'unverified' &&
-    classifyFocus(after) === 'composer' &&
-    after?.focused?.value !== null &&
-    after?.focused?.value !== undefined
+    (textInBox ||
+      (classifyFocus(after) === 'composer' && after?.focused?.value !== null && after?.focused?.value !== undefined))
   return { status: 'sent', confirmed, open }
 }

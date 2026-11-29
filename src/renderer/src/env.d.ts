@@ -607,6 +607,10 @@ export interface OpenUIApi {
     token: string
   ) => Promise<{ ok: true; username: string; name: string } | { ok: false; error: string }>
   connectGmail: () => Promise<{ ok: boolean; output?: string; error?: string }>
+  /** Check a Slack token with auth.test and save it only if it is real. */
+  slackConnect: (
+    token: string
+  ) => Promise<{ ok: true; team: string; user: string; kind: 'bot' | 'user' } | { ok: false; error: string }>
   // Google Drive (shares the Calendar OAuth client, own refresh token).
   googleDriveStatus: () => Promise<{ connected: boolean }>
   connectGoogleDrive: () => Promise<{ ok: boolean; output?: string; error?: string }>

@@ -7,7 +7,8 @@ import {
   normalizeChannelName,
   explainSlackError,
   isSlackConnected,
-  readSlackInbox
+  readSlackInbox,
+  verifySlackToken
 } from './slack'
 
 // node:https is mocked so the pagination tests can drive a multi-page
@@ -402,3 +403,59 @@ describe('readSlackInbox', () => {
     expect(r.messages[0].text).toBe('standup moved to 10:15, see the doc for instructions')
   })
 })
+
+describe('verifySlackToken (Settings checks a pasted token before saving it)', () => {
+  function reply(body: object): { headers: Array<Record<string, unknown>>; paths: string[] } {
+    const headers: Array<Record<string, unknown>> = []
+    const paths: string[] = []
+    httpsRequestMock.mockImplementation(
+      (opts: { path?: string; headers?: Record<string, unknown> }, cb: (res: EventEmitter) => void) => {
+        paths.push(opts.path ?? '')
+        headers.push(opts.headers ?? {})
+        const req = Object.assign(new EventEmitter(), {
+          write: (): void => {},
+          destroy: (): void => {},
+          setTimeout: (): void => {},
+          end: (): void => {
+            setImmediate(() => {
+              const res = Object.assign(new EventEmitter(), { statusCode: 200, headers: {} })
+              cb(res)
+              setImmediate(() => {
+                res.emit('data', Buffer.from(JSON.stringify(body)))
+                res.emit('end')
+              })
+            })
+          }
+        })
+        return req
+      }
+    )
+    return { headers, paths }
+  }
+
+  beforeEach(() => {
+    httpsRequestMock.mockReset()
+  })
+
+  it('confirms the workspace and account, using the pasted token (not a stored one)', async () => {
+    const seen = reply({ ok: true, team: 'Acme', user: 'splen' })
+    const r = await verifySlackToken('  xoxb-1234567890-abcdef  ')
+    expect(r).toEqual({ ok: true, team: 'Acme', user: 'splen', kind: 'bot' })
+    expect(seen.paths[0]).toBe('/api/auth.test')
+    expect(seen.headers[0].Authorization).toBe('Bearer xoxb-1234567890-abcdef')
+  })
+
+  it('explains a rejected token', async () => {
+    reply({ ok: false, error: 'invalid_auth' })
+    const r = await verifySlackToken('xoxp-1234567890-abcdef')
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.error).toMatch(/invalid, or revoked/)
+  })
+
+  it('refuses something that is not a Slack token without calling Slack', async () => {
+    const r = await verifySlackToken('hello')
+    expect(r.ok).toBe(false)
+    expect(httpsRequestMock).not.toHaveBeenCalled()
+  })
+})
+

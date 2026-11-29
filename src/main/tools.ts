@@ -1589,7 +1589,8 @@ export function parseWhatsAppUiProbe(stdout: string): WhatsAppUiProbe | null {
           value: typeof f.value === 'string' ? f.value : null
         }
       : null,
-    header
+    header,
+    composerValue: typeof o.composerValue === 'string' ? o.composerValue : null
   }
 }
 
@@ -2746,6 +2747,56 @@ async function cropPngRegion(
  * only ever a SUGGESTION the user reviews before sending. Never throws — returns
  * empty text on any failure.
  */
+/**
+ * Parse the UIA3 'read' output: the open chat's messages, oldest first, or null
+ * when nothing could be read (so the caller falls back to OCR). Exported for
+ * unit testing.
+ */
+export function parseWaReadResult(stdout: string): string[] | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout.trim())
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  if (o.status !== 'read') return null
+  const msgs = Array.isArray(o.messages)
+    ? o.messages.filter((m): m is string => typeof m === 'string' && m.trim() !== '')
+    : typeof o.messages === 'string'
+      ? [o.messages]
+      : []
+  return msgs.length > 0 ? msgs : null
+}
+
+/**
+ * The open chat's messages as exact text through UI Automation 3 (verified on
+ * the owner's WhatsApp 2.2646: message text lives in the raw view). Windows
+ * only; null when unavailable, which sends the caller to screenshot + OCR.
+ */
+async function readOpenWhatsAppChatText(): Promise<string[] | null> {
+  if (!IS_WIN || underUnitTest()) return null
+  try {
+    return parseWaReadResult(await runPowerShellScript(WA_UIA3_SCRIPT, uia3Env('read')))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Open a chat for READING with the same verified flow send_whatsapp_message
+ * uses (exact search row through UI Automation, header check, keyboard only as
+ * a fallback). True only when the chat is known to be open: confirmed by its
+ * header, or a message box is focused. Replaces search + blind Down/Enter,
+ * which on WhatsApp 2.2646 left the read pointed at whatever chat was already
+ * open (measured on the owner's machine).
+ */
+async function openWhatsAppChatForRead(contact: string): Promise<boolean> {
+  const result = await openWhatsAppChatVerified(whatsappDriver(), contact, whatsappTimings())
+  return result.status === 'opened' && result.confidence !== 'unverified'
+}
+
 export async function readWhatsAppChatText(
   name: string
 ): Promise<{ fullText: string; recentContext: string[] }> {
@@ -2778,9 +2829,15 @@ export async function readWhatsAppChatText(
 
     // Phase 2: re-search the CONFIRMED string and open it, mirroring
     // send_whatsapp_message's second phase.
-    await searchWhatsAppFor(resolution.resolved, nut)
-    await openTopWhatsAppSearchResult(nut)
+    if (!(await openWhatsAppChatForRead(resolution.resolved))) return { fullText: '', recentContext: [] }
     await delay(600)
+
+    // Exact text first (UI Automation 3); screenshot + OCR only as a fallback.
+    const exact = await readOpenWhatsAppChatText()
+    if (exact) {
+      const recentExact = exact.slice(-6).map(defangIncoming)
+      return { fullText: recentExact[recentExact.length - 1], recentContext: recentExact }
+    }
 
     // Window-scoped for the same reason the chat-list reader is: OCR'ing the
     // whole desktop here would splice unrelated on-screen text into the message
@@ -2936,13 +2993,18 @@ export async function readWhatsAppConversation(name: string, maxLines = 40): Pro
     throw asWhatsAppReadError(err, 'no_window', 'Could not search WhatsApp')
   }
   if (!resolution.resolved) return []
+  let opened = false
   try {
-    await searchWhatsAppFor(resolution.resolved, nut)
-    await openTopWhatsAppSearchResult(nut)
+    opened = await openWhatsAppChatForRead(resolution.resolved)
   } catch (err) {
     throw asWhatsAppReadError(err, 'no_window', 'Could not open the WhatsApp chat')
   }
+  // Not provably open: reading now would read whichever chat was on screen.
+  if (!opened) return []
   await delay(800)
+  // Exact text first (UI Automation 3); screenshot + OCR only as a fallback.
+  const exact = await readOpenWhatsAppChatText()
+  if (exact) return exact.slice(-maxLines).map(defangIncoming)
   const panes = await captureWhatsAppPanesForRead()
   const lines = await ocrWhatsAppPane(panes.conversation)
   return conversationLines(lines).slice(-maxLines).map(defangIncoming)
