@@ -22,7 +22,7 @@ type Mode = 'signin' | 'register'
 
 /** What Splen is, beside the form: three plain promises, numbered like a spec. */
 const POINTS: Array<[string, string]> = [
-  ['Reads what you missed', 'WhatsApp, Gmail and Telegram, summarised in one place.'],
+  ['Reads what you missed', 'WhatsApp, Gmail, Telegram and Slack, summarised in one place.'],
   ['Runs on this computer', 'Splen’s model lives on your machine. Your messages never leave it.'],
   ['Never sends on its own', 'Every reply waits for your OK before it goes out.']
 ]

@@ -391,10 +391,14 @@ export default function SettingsModal({
     window.openui
       .listMemories()
       .then((rows) => {
-        if (!cancelled) {
-          setMemories(rows)
-          setMemoriesState('ready')
+        if (cancelled) return
+        // Anything but a list is a failed read, never a crash of the panel.
+        if (!Array.isArray(rows)) {
+          setMemoriesState('failed')
+          return
         }
+        setMemories(rows)
+        setMemoriesState('ready')
       })
       .catch(() => {
         if (!cancelled) setMemoriesState('failed')
