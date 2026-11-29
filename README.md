@@ -1,132 +1,100 @@
 <p align="center">
-  <img src="resources/icon.png" width="88" alt="OpenUI">
+  <img src="resources/icon.png" width="88" alt="Splen">
 </p>
 
-<h1 align="center">OpenUI</h1>
-<p align="center"><b>A local-first AI copilot that lives in your menu bar</b><br>
-Chat, control your desktop, browse the web, and ship code — powered by a model running on <i>your</i> machine.</p>
+<h1 align="center">Splen</h1>
+<p align="center"><b>One place for your WhatsApp, Gmail, Telegram and Slack</b><br>
+Splen reads your messages, remembers the context, and answers or drafts replies. It runs on your computer.</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License">
-  <img src="https://img.shields.io/badge/version-7.1.1-informational.svg" alt="Version 7.1.1">
+  <img src="https://img.shields.io/badge/version-7.4.0-informational.svg" alt="Version 7.4.0">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey.svg" alt="Windows | macOS">
-  <img src="https://img.shields.io/badge/engine-Ollama-000000.svg" alt="Ollama powered">
-  <a href="https://github.com/Satyabrat2005/Openui/actions/workflows/pr-check.yml"><img src="https://github.com/Satyabrat2005/Openui/actions/workflows/pr-check.yml/badge.svg" alt="PR Check"></a>
+  <img src="https://img.shields.io/badge/status-beta-orange.svg" alt="Beta">
+  <a href="https://github.com/Satyabrat2005/Splen/actions/workflows/pr-check.yml"><img src="https://github.com/Satyabrat2005/Splen/actions/workflows/pr-check.yml/badge.svg" alt="PR Check"></a>
 </p>
 
 ---
 
-OpenUI is an Electron + React desktop app that sits in your tray and does real work: it can operate your OS (open apps, click, type, read the screen via OCR), automate the browser, review and push code to GitHub, manage your calendar, and rewrite your files — all driven by a local Ollama model, with no API key, no sign-up, and no message limit to get started.
+Ask Splen things like:
 
-## Contents
+- "Summarise my unread WhatsApp chats"
+- "What did I miss in Gmail today?"
+- "What did Ravi say on Slack about the contract?"
+- "Draft a reply to my last Telegram message"
 
-[Why it's different](#why-its-different) · [Quick start](#quick-start) · [What it can do](#what-it-can-do) · [Three flavors of multi-agent](#three-flavors-of-multi-agent) · [Model routing](#model-routing) · [Security & trust](#security--trust) · [Building from source](#building-from-source) · [Docs](#further-reading)
+Splen reads the channels you connect, keeps short notes about what it read, and uses them later, even on a different channel. **It never sends a message without showing you first and asking.**
 
-## Why it's different
+## Channels
 
-| | |
-|---|---|
-| **Local by default** | Every chat, plan, and coding turn streams from Ollama on your own hardware. No cloud key is required to use the app fully. |
-| **A real desktop agent** | Mouse/keyboard control, screenshots + OCR, clipboard, and a home-directory-confined filesystem — not just a chat window. |
-| **Three separate multi-agent systems** | Conversational fan-out, git-worktree-isolated coding subagents, and an idle-time autonomous coding loop — each scoped to what it's actually good at. |
-| **Guarded, not just capable** | Per-site browser consent + content sanitization, human-gated GitHub writes, path-confined sandboxes, and opt-in (not opt-out) telemetry. |
-| **One clean codebase** | A single TypeScript/Electron tree — the earlier disconnected Python prototype and three experimental backend stacks have been removed entirely. |
+| Channel | How it connects | What Splen can do |
+|---|---|---|
+| **WhatsApp** | Built in. Works with WhatsApp Desktop on your computer; keep it signed in. | Read chats and unread messages, summarise, open a chat, draft and send (after you approve) |
+| **Gmail** | Sign in with Google in Settings → Channels | Read and search mail, summarise, draft and send (after you approve) |
+| **Telegram** | Paste a bot token from @BotFather; Splen checks it with Telegram before saving | Read chats, summarise, send (after you approve) |
+| **Slack** | Paste a token from api.slack.com/apps; Splen checks it with Slack before saving | Read channels, search, summarise, send (after you approve) |
+
+The **unified inbox** reads every connected channel in one pass for questions like "what's my summary?".
+
+## Memory
+
+After Splen reads or sends a message, it saves a one-line note (who, which channel, what it was about) and uses it as context later. You can see every note in **Settings → Memory** and forget any of them, a whole person, or everything. Notes are stored only on your computer.
+
+## Privacy
+
+- The Splen model runs on your computer. Your messages are not sent to a cloud model.
+- Channel tokens are encrypted with your operating system's keystore.
+- Anything outgoing (a message, an email) shows you the exact recipients and text and waits for your yes.
+- Telemetry is opt-in, and crash reporting needs both a configured DSN and your consent.
+
+## How WhatsApp works on Windows
+
+WhatsApp Desktop 2.24 and newer is a WinUI 3 window with the WhatsApp web app inside it. Windows' older accessibility API sees almost nothing in it (8 elements in our measurement), so Splen uses UI Automation 3, which sees the whole app (about 17,000 elements). With it, Splen:
+
+- finds the exact chat row in the search results and clicks it, instead of pressing Down and Enter blindly;
+- confirms the open chat from its header before doing anything else;
+- reads messages as exact text, with OCR only as a fallback;
+- before sending, checks that the message box holds your message, and afterwards checks that it has gone. It never reports "sent" without that check.
+
+Tested end to end on WhatsApp Desktop 2.2646 for Windows.
 
 ## Quick start
 
 ```bash
-git clone https://github.com/Satyabrat2005/Openui.git
-cd Openui
+git clone https://github.com/Satyabrat2005/Splen.git
+cd Splen
 npm install
 npm run dev
 ```
 
-Create an account (or sign in) on the screen that appears, then download the
-models from **Settings › Local model** — OpenUI pulls them for you, with real
-progress, and starts the Ollama service itself. Downloading a model is never a
-terminal step. You do need [Ollama](https://ollama.com/download) installed; the
-app links you to the installer if it isn't.
-
-No `.env` file is required to start chatting. `.env.example` documents optional integrations (voice, calendar, GitHub tokens, hosted cloud tier) that layer on top.
-
-## What it can do
-
-| Category | Capabilities |
-|---|---|
-| **Desktop control** | Open/close/list apps; full mouse control (move, left/right/double-click, wheel scroll in native apps); keyboard automation (type text **and** OS-level shortcuts like Ctrl+C, Alt+Tab, Win, F5); screenshots with OCR (Tesseract); clipboard read/write; filesystem tools confined to the home directory with human-in-the-loop confirmation on destructive actions |
-| **Browser automation** | Playwright-driven browsing that asks per-site consent before automating a new domain, sanitizes page content pulled into context, and falls back to an in-page vision pass when structured extraction fails |
-| **GitHub** | 9 tools — read (list open PRs, get PR diff, post PR comment) and write (check/create repo, update README, push files, open PR, merge). Opening and merging a PR is **always** a human click, regardless of autonomy level |
-| **Coding** | `edit_file`, `search_code`, local `git` tools, and a per-project **semantic codebase index** (HNSW vector search over a `.gitignore`-aware, incrementally re-embedded store) via `search_codebase_semantic` |
-| **Voice** | Push-to-talk capture, Whisper transcription, ElevenLabs/OpenAI text-to-speech |
-| **Productivity** | Native spreadsheet automation (read/write/update cells/formulas via exceljs), Google Calendar invites, an interactive `run_python`, and `research_web` — citation-backed web research over the connected browser with no API key |
-| **Documents & design** | PDF parsing, plus a bidirectional Figma pipeline. **Figma → code:** design review with Claude Vision, design-system extraction (palette, type scale, spacing, radii, shadows — ranked by real usage and named from published Styles or Figma Variables, with a WCAG contrast audit), token export to CSS/SCSS/JSON/Tailwind/TS, and frame→code generation that builds from exact node geometry plus real inline SVG for icons rather than a screenshot. **Code → Figma:** describe a design and OpenUI builds it as real, editable layers — frames, auto-layout, text, shapes — through a local builder plugin, since the REST API cannot write file content |
-| **MCP** | Ships as an MCP client — bring your own Model Context Protocol servers (the included `mcp-config.json` is a fully commented-out template; zero servers are wired up out of the box) |
-
-## Three flavors of multi-agent
-
-OpenUI doesn't have one "multi-agent mode" — it has three, each shaped for a different job:
-
-| System | Kicks in when | Isolation model | What it's for |
-|---|---|---|---|
-| **Conversational subagents** | You ask for several independent things at once | Tool-restricted, up to 4 running concurrently via `Promise.all` | "Check my inbox and also summarize this PDF" |
-| **Coding subagents** | You ask for parallel code changes | One **git worktree per subtask**, dependency-ordered scheduling, a per-worker verify gate | Larger refactors split into independent, conflict-safe pieces, merged back serially |
-| **Autonomous Coding Mode** | You step away (idle ≥ 5 min) or flip "I'm busy" | A confined sandbox workspace under a visible `~/OpenUI Projects` folder (VS Code opens automatically on the first write) | Pulls a task from `todo.json` or GitHub Issues, then writes code → runs the full test suite → debugs → iterates (≤ 5 tasks per idle window) — and pauses the instant you're back |
-
-All local generation — interactive or autonomous — is serialized through a single-flight lock (`ollamaLock.ts`), since the default hardware target is one 8 GB-VRAM GPU that holds one model at a time.
-
-## Model routing
-
-By default OpenUI is **Ollama-only**: chat, planning, and the coding agent all resolve against whatever compatible model `ollama list` reports, with `qwen3.5` and `qwen2.5-coder:7b` as the expected pair.
-
-An optional **cloud tier** (Anthropic/OpenAI, billed via Stripe + Supabase) exists in the codebase for teams that want a hosted option, but it ships **off**. Turning it on requires all three of:
-
-1. `OPENUI_ENABLE_CLOUD=1` at build/run time (the master switch, off by default),
-2. the in-app Settings toggle, and
-3. a real API key.
-
-With all three set, tiers and daily cloud-message limits look like this:
-
-| Tier | Price | Cloud messages/day | Notes |
-|---|---|---|---|
-| Free | $0 | 5 | Local Ollama use is always unlimited regardless of tier |
-| Pro | $19/mo | 500 | |
-| Enterprise | $49/mo | Unlimited | Adds premium/frontier models |
-
-## Security & trust
-
-- **Browser automation** asks consent per site and sanitizes scraped content before it reaches the model (`browser/consent.ts`, `browser/sanitizer.ts`).
-- **GitHub writes** (`open_pull_request`, `merge_pr`) are human-gated no matter what autonomy level is active.
-- **Autonomous coding** is contained, not sandboxed against hostile code: paths are confined to the workspace, writes are capped at 512 KB/file, `npm test` runs with a 120 s timeout, and the background loop has zero desktop-control tools — it cannot move a mouse or launch another app.
-- **Telemetry is opt-in** (PostHog) and **crash reporting is dual-gated** — a Sentry DSN must be configured *and* the user must consent — with PII scrubbed before anything is sent.
-- A broken-object-level-authorization (IDOR) bug in the `create-checkout`, `check-subscription`, and `customer-portal` billing edge functions — which read `userId` straight from an unauthenticated request body — is fixed, brought in line with `chat-proxy`'s existing token-verified user check.
-- 136 tests passing, clean `tsc --noEmit`, covering the tool-execution trust boundary, agent loop, and persistence layer.
-- MIT licensed, single TypeScript/Electron codebase — no orphaned prototype trees shipping alongside the real app.
+Sign in on the first screen, then follow the setup: Splen downloads its model (a one-time download of about 2.8 GB) and shows you how to connect each channel. No `.env` file is needed to start. `.env.example` lists the optional settings.
 
 ## Building from source
 
 ```bash
-npm run typecheck      # tsc --noEmit
-npm run test           # vitest run
-npm run fetch:ocr-langs # download bundled OCR language packs → ./tessdata
-npm run build:mac      # electron-vite build && electron-builder --mac
-npm run build:win      # electron-vite build && electron-builder --win
+npm run typecheck        # tsc --noEmit
+npm run test             # vitest run
+npm run fetch:ocr-langs  # OCR language packs into ./tessdata (the build runs this for you)
+npm run build:win        # Windows installer
+npm run build:mac        # macOS app
 ```
 
-Every PR runs typecheck/test/build in CI (`.github/workflows/pr-check.yml`); tagged releases build signed macOS + Windows installers (`.github/workflows/release.yml`). Local semantic-search/RAG indexing (`hnswlib-node`) ships **macOS-only** — it's stripped from Windows builds due to native ABI constraints.
+Every pull request runs typecheck, tests and a build in CI (`.github/workflows/pr-check.yml`). Tagged releases build the Windows and macOS installers (`.github/workflows/release.yml`).
 
-**Screen OCR languages.** Free-tier screen reading uses local Tesseract OCR. The trained-data packs (English, Spanish, French, German, Portuguese, Hindi, Japanese, Chinese — ~16 MB total) are gitignored binaries fetched by `npm run fetch:ocr-langs` into `./tessdata`; `build:mac`/`build:win` run this automatically before packaging. Pick a language (or **Auto**, which follows the OS locale) under **Settings → Screen OCR language**; a non-English UI whose pack isn't installed fails with a clear message instead of returning garbage English OCR.
+## Project status
 
-## Further reading
+Splen is in **beta**. It grew out of OpenUI, a general desktop assistant, so the codebase still contains OpenUI features that Splen doesn't use (they're hidden in the app). Existing OpenUI installs upgrade in place and keep all their data.
+
+## Docs
 
 | Doc | Covers |
 |---|---|
-| [`ARCHITECTURE.md`](./ARCHITECTURE.md) | Deep dive on the agent loop, tool registry, and process boundaries |
-| [`ENGINEERING_HIGHLIGHTS.md`](./ENGINEERING_HIGHLIGHTS.md) | Notable implementation details, with file/line pointers |
+| [`docs/SPLEN-MODEL-CARD.md`](./docs/SPLEN-MODEL-CARD.md) | The Splen model: what it's trained for, how it's evaluated, and its limits |
+| [`ARCHITECTURE.md`](./ARCHITECTURE.md) | The agent loop, the tool registry and process boundaries |
 | [`CHANGELOG.md`](./CHANGELOG.md) | Version history |
-| [`docs/DEMO_RUNBOOK.md`](./docs/DEMO_RUNBOOK.md) | Steps for a reliable live demo |
-| [`docs/INSTALL-MACOS-BETA.md`](./docs/INSTALL-MACOS-BETA.md) | macOS beta install instructions |
-| [`supabase/functions/README.md`](./supabase/functions/README.md) | The edge functions behind the optional cloud tier |
+| [`docs/INSTALL-WINDOWS-BETA.md`](./docs/INSTALL-WINDOWS-BETA.md) | Windows beta install |
+| [`docs/INSTALL-MACOS-BETA.md`](./docs/INSTALL-MACOS-BETA.md) | macOS beta install |
 
 ## License
 
-MIT © OpenUI, 2025
+MIT © Splen, 2026

@@ -35,6 +35,8 @@ export interface SplenGenerateRequest {
   seed?: number
   /** Cap on reply tokens. The app leaves it unset (the window is the cap); the gate sets 1024. */
   maxTokens?: number
+  /** Aborting stops the generation; it rejects with `signal.reason`. */
+  signal?: AbortSignal
   onText: (text: string) => void
 }
 
@@ -50,6 +52,20 @@ export interface SplenBackend {
 }
 
 export type SplenBackendFactory = (modelPath: string) => Promise<SplenBackend>
+
+/** A generation ran past its deadline and was stopped. */
+export class SplenTimeoutError extends Error {
+  readonly timeoutMs: number
+
+  constructor(timeoutMs: number) {
+    super(
+      `Splen took longer than ${Math.round(timeoutMs / 1000)} seconds to answer, so I stopped it. ` +
+        'Nothing more was done for this request. Try again — a shorter message usually helps.'
+    )
+    this.name = 'SplenTimeoutError'
+    this.timeoutMs = timeoutMs
+  }
+}
 
 /** The prompt does not fit in the largest window the runtime will open. */
 export class SplenPromptTooLongError extends Error {

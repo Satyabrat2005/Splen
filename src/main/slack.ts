@@ -128,9 +128,10 @@ interface SlackResponse {
 function slackApi(
   method: string,
   httpMethod: 'GET' | 'POST',
-  params: Record<string, string | number>
+  params: Record<string, string | number>,
+  tokenOverride?: string
 ): Promise<SlackResponse> {
-  const token = getSlackToken()
+  const token = tokenOverride ?? getSlackToken()
   if (!token) {
     return Promise.reject(
       new Error('No Slack token configured. Open Settings → Slack and paste a bot/user token, or set the SLACK_TOKEN env var.')
@@ -370,6 +371,35 @@ async function search_slack(args: Record<string, unknown>): Promise<ToolResult> 
 // ── structured read for the unified-inbox summary ───────────────────────────
 
 /** One Slack message as structured data, for callers that reason over it. */
+/** What auth.test said about a pasted token, or why it failed. */
+export type SlackVerifyResult =
+  | { ok: true; team: string; user: string; kind: 'bot' | 'user' }
+  | { ok: false; error: string }
+
+/**
+ * Check a pasted token with Slack (auth.test, read-only) BEFORE it is saved, so
+ * Settings can say "Connected to Acme as @splen" — or exactly what is wrong —
+ * instead of "Token saved" for a typo that only fails on the first real request.
+ */
+export async function verifySlackToken(raw: string): Promise<SlackVerifyResult> {
+  const token = raw.trim()
+  if (!/^xox[bp]-[A-Za-z0-9-]{10,}$/.test(token)) {
+    return {
+      ok: false,
+      error: 'That does not look like a Slack token. It starts with xoxb- (bot) or xoxp- (user); copy the whole value from api.slack.com/apps.'
+    }
+  }
+  try {
+    const resp = await slackApi('auth.test', 'POST', {}, token)
+    if (!resp.ok) return { ok: false, error: `Slack rejected this token: ${explainSlackError(String(resp.error ?? 'unknown'))}` }
+    const team = typeof resp.team === 'string' ? resp.team : 'your workspace'
+    const user = typeof resp.user === 'string' ? resp.user : 'this token'
+    return { ok: true, team, user, kind: token.startsWith('xoxb-') ? 'bot' : 'user' }
+  } catch (err) {
+    return { ok: false, error: `Could not reach Slack: ${(err as Error).message}` }
+  }
+}
+
 export interface SlackInboxMessage {
   /** "#eng" — the channel it was posted in. */
   channel: string

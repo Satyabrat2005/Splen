@@ -44,6 +44,7 @@ interface NlcCompletion {
     input: Token[],
     options: {
       onTextChunk?: (text: string) => void
+      signal?: AbortSignal
       maxTokens?: number
       temperature?: number
       topK?: number
@@ -117,6 +118,7 @@ export async function createLlamaCppBackend(modelPath: string): Promise<SplenBac
       try {
         return await completion.generateCompletion(tokens, {
           onTextChunk: req.onText,
+          ...(req.signal ? { signal: req.signal } : {}),
           maxTokens: Math.min(size - tokens.length, req.maxTokens ?? Infinity),
           temperature: SPLEN_SAMPLING.temperature,
           topK: SPLEN_SAMPLING.topK,

@@ -237,7 +237,8 @@ const api = {
     return (): void => { ipcRenderer.removeListener('openui:window:maximized', fn) }
   },
 
-  chat: (message: string, tier: Tier): Promise<void> =>
+  /** false = refused (another turn is running); nothing was started. */
+  chat: (message: string, tier: Tier): Promise<boolean | void> =>
     ipcRenderer.invoke('openui:chat', { message, tier }),
 
   // ── MCP connectors ──────────────────────────────────────────────────────────
@@ -708,6 +709,10 @@ const api = {
     ipcRenderer.invoke('openui:telegram-connect', token),
   connectGmail: (): Promise<{ ok: boolean; output?: string; error?: string }> =>
     ipcRenderer.invoke('openui:connect-gmail'),
+  slackConnect: (
+    token: string
+  ): Promise<{ ok: true; team: string; user: string; kind: 'bot' | 'user' } | { ok: false; error: string }> =>
+    ipcRenderer.invoke('openui:slack-connect', token),
 
   // ── Google Drive (shares the Calendar OAuth client, own refresh token) ──────
   googleDriveStatus: (): Promise<{ connected: boolean }> =>

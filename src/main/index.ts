@@ -1,5 +1,7 @@
 // Must be the first import — see loadEnv.ts for why the ordering matters.
 import './loadEnv'
+// Second: pin the user-data folder before anything opens it (see userDataPath.ts).
+import './userDataPath'
 import { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, session, shell, desktopCapturer, dialog } from 'electron'
 import { join } from 'path'
 import { registerAgentIPC, registerConversationIPC, clearHistory } from './agent'
@@ -17,6 +19,7 @@ import { registerWaitlistIPC } from './waitlist'
 import { closeBrowser } from './tools'
 import { connectGoogleCalendar, hasBuiltInGoogleClient, isGoogleCalendarConnected } from './googleCalendar'
 import { TELEGRAM_TOKEN_SETTING_KEY, verifyTelegramToken } from './telegram'
+import { SLACK_TOKEN_SETTING_KEY, verifySlackToken } from './slack'
 import { connectGmail, isGmailConnected } from './gmail'
 import { connectGoogleDrive, isGoogleDriveConnected } from './googleDrive'
 import { connectMcpServer, disconnectAll, type McpServerConfig } from './mcp-client'
@@ -317,7 +320,7 @@ function createTray(): void {
   }
 
   tray = new Tray(icon)
-  tray.setToolTip('OpenUI')
+  tray.setToolTip('Splen')
 
   const contextMenu = Menu.buildFromTemplate([
     { label: 'Show / Hide OpenUI', click: () => toggleWindow() },
@@ -617,6 +620,13 @@ app.whenReady().then(async () => {
   ipcMain.handle('openui:telegram-connect', async (_event, token: unknown) => {
     const result = await verifyTelegramToken(typeof token === 'string' ? token : '')
     if (result.ok) database.settings.setSetting(TELEGRAM_TOKEN_SETTING_KEY, String(token).trim())
+    return result
+  })
+
+  // Slack: same idea, checked with auth.test (read-only) and saved only if real.
+  ipcMain.handle('openui:slack-connect', async (_event, token: unknown) => {
+    const result = await verifySlackToken(typeof token === 'string' ? token : '')
+    if (result.ok) database.settings.setSetting(SLACK_TOKEN_SETTING_KEY, String(token).trim())
     return result
   })
 

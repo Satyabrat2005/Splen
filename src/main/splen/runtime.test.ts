@@ -19,6 +19,7 @@ import {
   SPLEN_MAX_CONTEXT,
   unloadSplen,
   SplenNotInstalledError,
+  SplenTimeoutError,
   SPLEN_IDLE_UNLOAD_MS,
   type SplenBackend,
   type SplenGenerateRequest
@@ -196,5 +197,42 @@ describe('generateSplen', () => {
 
     await generateSplen(req)
     expect(factory).toHaveBeenCalledTimes(2)
+  })
+})
+
+// Liveness: the owner's packaged build had a turn run 652 s. A reply is now
+// capped and every generation has a deadline, so a runaway or stuck generation
+// ends the turn with a visible error instead of holding it open.
+describe('generateSplen — bounded', () => {
+  it('forwards the reply cap and an abort signal to the engine', async () => {
+    install()
+    const fake = fakeBackend('hi')
+    setSplenBackendFactoryForTests(async () => fake.backend)
+    await generateSplen({ systemPrompt: 's', turns: [], numCtx: 8192, onDelta: () => {}, maxTokens: 1024, timeoutMs: 60_000 })
+    expect(fake.calls[0].maxTokens).toBe(1024)
+    expect(fake.calls[0].signal).toBeInstanceOf(AbortSignal)
+    expect(fake.calls[0].signal?.aborted).toBe(false)
+  })
+
+  it('aborts a generation that runs past its deadline and rejects with SplenTimeoutError', async () => {
+    install()
+    let seen: AbortSignal | undefined
+    const hanging: SplenBackend = {
+      // Never finishes on its own — only the abort ends it, the way
+      // node-llama-cpp rejects with signal.reason.
+      generate: (req) =>
+        new Promise((_resolve, reject) => {
+          seen = req.signal
+          req.signal?.addEventListener('abort', () => reject(new Error('engine aborted')))
+        }),
+      async dispose() {}
+    }
+    setSplenBackendFactoryForTests(async () => hanging)
+    const err = await generateSplen({ systemPrompt: 's', turns: [], numCtx: 8192, onDelta: () => {}, timeoutMs: 30 }).catch(
+      (e: unknown) => e
+    )
+    expect(seen?.aborted).toBe(true)
+    expect(err).toBeInstanceOf(SplenTimeoutError)
+    expect(String((err as Error).message)).toMatch(/took longer than/)
   })
 })

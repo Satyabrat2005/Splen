@@ -9,7 +9,7 @@ import { formatBytes } from '../../lib/formatBytes'
  *   1. Download Splen  — the one thing a user must do. It keeps downloading in
  *                         the background, so Continue is never blocked on it.
  *   2. Your channels   — what works now (WhatsApp Desktop) and what is one
- *                         click away later (Gmail, Telegram) — no forms here.
+ *                         click away later (Gmail, Telegram, Slack) — no forms here.
  *   3. Ready           — three things to try; picking one runs it first.
  *
  * Every step has its states: the model missing / downloading / installed /
@@ -222,6 +222,11 @@ export default function SplenSetup({ onComplete, initialStep, onStepChange }: Pr
               <li>
                 <span className="ou-setup-ch-name">Telegram</span>
                 <span className="ou-setup-ch-body">Create a bot with @BotFather and paste its token in Settings → Telegram.</span>
+                <span className="ou-setup-ch-state">Later</span>
+              </li>
+              <li>
+                <span className="ou-setup-ch-name">Slack</span>
+                <span className="ou-setup-ch-body">Create a Slack app token at api.slack.com/apps and paste it in Settings → Slack.</span>
                 <span className="ou-setup-ch-state">Later</span>
               </li>
             </ul>

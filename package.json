@@ -1,9 +1,9 @@
 {
     "name": "openui",
     "version": "7.4.0",
-    "description": "OpenUI — a cross-platform (Windows + macOS) menu-bar / system-tray AI assistant (Electron + Vite + React + TypeScript)",
+    "description": "Splen: reads your WhatsApp, Gmail, Telegram and Slack, remembers the context, and answers or drafts replies. Private, on your computer.",
     "main": "./out/main/index.js",
-    "author": "OpenUI",
+    "author": "Splen",
     "license": "MIT",
     "scripts": {
         "postinstall": "electron-builder install-app-deps && node scripts/generate-tray-icon.cjs && node scripts/convert-icon.js",
@@ -21,11 +21,11 @@
     },
     "build": {
         "appId": "com.openui.app",
-        "productName": "OpenUI",
+        "productName": "Splen",
         "publish": {
             "provider": "github",
             "owner": "Satyabrat2005",
-            "repo": "Openui"
+            "repo": "Splen"
         },
         "directories": {
             "output": "dist"
@@ -96,8 +96,8 @@
             "entitlements": "resources/entitlements.mac.plist",
             "entitlementsInherit": "resources/entitlements.mac.plist",
             "extendInfo": {
-                "NSMicrophoneUsageDescription": "OpenUI uses the microphone for push-to-talk voice input, transcribed via Whisper.",
-                "NSAppleEventsUsageDescription": "OpenUI can open and control other apps (e.g. Calendar) when you ask it to."
+                "NSMicrophoneUsageDescription": "Splen uses the microphone for push-to-talk voice input, transcribed via Whisper.",
+                "NSAppleEventsUsageDescription": "Splen can open and control other apps (e.g. Calendar) when you ask it to."
             }
         },
         "dmg": {
@@ -133,23 +133,23 @@
                 }
             ],
             "icon": "resources/icon.ico",
-            "artifactName": "OpenUI-Setup-${version}.${ext}"
+            "artifactName": "Splen-Setup-${version}.${ext}"
         },
         "nsis": {
             "oneClick": false,
             "allowToChangeInstallationDirectory": true,
             "installerIcon": "resources/icon.ico",
             "uninstallerIcon": "resources/icon.ico",
-            "uninstallDisplayName": "OpenUI",
+            "uninstallDisplayName": "Splen",
             "installerHeader": "resources/installer-header.bmp",
             "installerSidebar": "resources/installer-sidebar.bmp",
             "uninstallerSidebar": "resources/installer-sidebar.bmp",
             "license": "LICENSE",
             "createDesktopShortcut": true,
             "createStartMenuShortcut": true,
-            "shortcutName": "OpenUI",
+            "shortcutName": "Splen",
             "runAfterFinish": true,
-            "menuCategory": "OpenUI",
+            "menuCategory": "Splen",
             "deleteAppDataOnUninstall": false
         }
     },

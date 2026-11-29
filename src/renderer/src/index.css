@@ -4487,6 +4487,9 @@ body {
    352. No entrance animation (content appears instantly). Authoritative values.
 ═══════════════════════════════════════════════════════════════════════════ */
 .ou-rc { flex: 1; min-height: 0; display: flex; background: var(--ou-bg-app); }
+/* .ou-content is a block, so flex: 1 alone never stretched the console: the
+   sidebar and composer stopped short of the window bottom. Fill it. */
+.ou-content > .ou-rc { height: 100%; }
 
 /* ── Sidebar ─────────────────────────────────────────────────────────────── */
 .ou-rc-sidebar {

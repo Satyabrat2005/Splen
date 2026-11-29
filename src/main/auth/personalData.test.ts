@@ -89,6 +89,29 @@ describe('a different account signing in', () => {
     expect(switched).not.toHaveBeenCalled()
   })
 
+  // The guided Gmail setup stores the user's own Google client as two settings.
+  // Only the secret was wiped, so the next account found the previous person's
+  // Client ID pre-filled (masked) and connecting sent them to that person's
+  // Google project. Both halves go, and a fresh connect starts from nothing.
+  it('removes BOTH halves of the previous person’s Google OAuth client', () => {
+    setActiveUser('first')
+    database.settings.setSetting('google_oauth_client_id', 'first-person.apps.googleusercontent.com')
+    database.settings.setSetting('google_oauth_client_secret', 'first-person-secret')
+    database.settings.setSetting('gmail_refresh_token', 'refresh-of-first-person')
+
+    setActiveUser('second')
+    expect(database.settings.getSetting('google_oauth_client_id')).toBeNull()
+    expect(database.settings.getSetting('google_oauth_client_secret')).toBeNull()
+    expect(database.settings.getSetting('gmail_refresh_token')).toBeNull()
+
+    // The new person's own client and connection are stored normally afterwards.
+    database.settings.setSetting('google_oauth_client_id', 'second.apps.googleusercontent.com')
+    database.settings.setSetting('google_oauth_client_secret', 'second-secret')
+    database.settings.setSetting('gmail_refresh_token', 'refresh-of-second')
+    expect(database.settings.getSetting('google_oauth_client_id')).toBe('second.apps.googleusercontent.com')
+    expect(database.settings.getSetting('gmail_refresh_token')).toBe('refresh-of-second')
+  })
+
   it('clears the WhatsApp auto-reply under the key the app actually uses', () => {
     expect(AUTO_REPLY_KEY).toBe(AUTO_REPLY_SETTING_KEY)
   })

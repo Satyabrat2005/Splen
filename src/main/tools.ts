@@ -20,7 +20,12 @@
  * installed. A missing or unsupported package surfaces as a friendly
  * ToolResult error instead of crashing the agent loop.
  */
-import { TIER_TOOL_REQUIREMENTS, toolAllowedForTier, type Tier } from './toolTiers'
+import {
+  TIER_TOOL_REQUIREMENTS,
+  toolAllowedForTier,
+  toolCapabilityAvailable,
+  type Tier
+} from './toolTiers'
 import { arePaidPlansEnabled } from './stripe/pricing'
 import { execFile, spawn } from 'node:child_process'
 import { CODING_DISABLED_MESSAGE, isCodingEnabled, isCodingTool } from './capabilities'
@@ -39,6 +44,8 @@ import {
   findBadgeRows,
   findPaneSplit,
   parseChatList,
+  asWhatsAppReadError,
+  WhatsAppReadError,
   type ListedChat
 } from './whatsappLayout'
 import { database } from './database'
@@ -89,7 +96,8 @@ import {
   isGmailConnected,
   sendGmailMessage,
   createGmailDraft,
-  findEmailThread as gmailFindThread
+  findEmailThread as gmailFindThread,
+  type EmailThreadCandidate
 } from './gmail'
 import { createHash } from 'node:crypto'
 import { callChatProxyText } from './edgeFunctions'
@@ -105,8 +113,19 @@ import {
 } from './visionAction'
 import { originOf, isOriginGranted, listGrantedOrigins } from './browser/consent'
 import { sanitizePageText, defangPageText } from './browser/sanitizer'
-import { defangIncoming } from './untrustedMessages'
+import { defangIncoming, wrapUntrustedMessages } from './untrustedMessages'
 import { missingRecipientError } from './sendGuards'
+import { normalizeTelegramArgs } from './telegram'
+import {
+  openWhatsAppChat as openWhatsAppChatVerified,
+  sendWhatsAppMessage as sendWhatsAppMessageVerified,
+  resolveWhatsAppContact as resolveWhatsAppContactVerified,
+  pickSearchResult,
+  type WaKey,
+  type WhatsAppDriver,
+  type WhatsAppUiProbe
+} from './whatsappAutomation'
+import { WA_UIA3_SCRIPT, uia3Env } from './whatsappUia3'
 
 // execFile (no shell) is used so arguments are passed as an argv array —
 // there is no shell to interpret quotes, pipes, $(...) or `;`.
@@ -743,9 +762,35 @@ async function list_apps(args: Record<string, unknown>): Promise<ToolResult> {
 // search_files also uses SENSITIVE_PATH_RE to withhold credential/token paths
 // (AppData, ~/.ssh, ~/.aws …) from the model, even though they sit inside $HOME.
 
+/**
+ * True inside a vitest worker. vi.mock does NOT intercept the plain require()
+ * that loads nut-js, so a unit test that reached loadNut() used to get the REAL
+ * keyboard driver and type into whatever window had focus on the developer's
+ * machine. Under vitest the real driver is refused outright; tests inject a fake.
+ */
+function underUnitTest(): boolean {
+  return Boolean(process.env.VITEST)
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let nativeInputLoaderOverride: (() => any) | null = null
+
+/** Tests only: replace the nut-js loader (e.g. with a spy that throws). */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function setNativeInputLoaderForTests(loader: (() => any) | null): void {
+  nativeInputLoaderOverride = loader
+}
+
 /** Lazily load nut-js, falling back to the community fork (same public API). */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function loadNut(): any {
+  if (nativeInputLoaderOverride) return nativeInputLoaderOverride()
+  if (underUnitTest()) {
+    throw new Error(
+      'Refusing to load the real nut-js keyboard/mouse driver under vitest — it would type on this machine. ' +
+        'Inject a fake (setWhatsAppDriverForTests / setNativeInputLoaderForTests).'
+    )
+  }
   return requireFirst(['@nut-tree/nut-js', '@nut-tree-fork/nut-js'])
 }
 
@@ -1344,7 +1389,16 @@ function whatsappTimings(): {
  * so the Store/UWP app is found the same way `open_app WhatsApp` finds it.
  * Callers must have already passed checkAccessibility().
  */
+/** Test-only: replace the real WhatsApp launch with a fake (null restores it). */
+let whatsAppLauncherOverride: (() => Promise<void>) | null = null
+export function setWhatsAppLauncherForTests(launcher: (() => Promise<void>) | null): void {
+  whatsAppLauncherOverride = launcher
+}
+
 async function launchAndFocusWhatsApp(): Promise<void> {
+  if (whatsAppLauncherOverride) return whatsAppLauncherOverride()
+  // Never launch/foreground the developer's real WhatsApp from a unit test.
+  if (underUnitTest()) throw new Error('Refusing to launch the real WhatsApp under vitest — inject a fake driver.')
   const { launchMs } = whatsappTimings()
   if (IS_MAC) {
     await runAppleScript('tell application "WhatsApp" to activate')
@@ -1415,6 +1469,429 @@ async function openWhatsAppChatViaKeyboard(contact: string, nut: any): Promise<v
   await launchAndFocusWhatsApp()
   await searchWhatsAppFor(contact, nut)
   await openTopWhatsAppSearchResult(nut)
+}
+
+/**
+ * Read-only UI Automation snapshot of WhatsApp Desktop (Windows): which element
+ * holds keyboard focus, and the text names in the open chat's header strip.
+ * This is how the open/send flow checks itself WITHOUT OCR (tesseract.js has
+ * crashed in the packaged build). It reads; it never clicks or types.
+ *
+ * Header strip: right of the chat list (x > 33% of the window) and within the
+ * top ~16%, where WhatsApp draws the open chat's name. Chrome caught by that
+ * band (call buttons, caption buttons, presence lines) is filtered out in
+ * whatsappAutomation.headerNameCandidates.
+ *
+ * Focus ownership is decided by walking the focused element's ancestors up to
+ * the WhatsApp window, not by process id: the WebView2 content runs in
+ * msedgewebview2.exe, so a process comparison would always say "outside".
+ */
+const WA_UIA_PROBE_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$AE = [System.Windows.Automation.AutomationElement]
+$TS = [System.Windows.Automation.TreeScope]
+$CT = [System.Windows.Automation.ControlType]
+$result = [ordered]@{ windowFound = $false; focusInWindow = $false; focused = $null; header = @() }
+$wa = $null
+foreach ($w in $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
+  $n = [string]$w.Current.Name
+  if ($n -match '^(\\(\\d+\\)\\s*)?WhatsApp(\\s+Beta)?$') { $wa = $w; break }
+}
+if ($wa -ne $null) {
+  $result.windowFound = $true
+  $f = $null
+  try { $f = $AE::FocusedElement } catch { $f = $null }
+  if ($f -ne $null) {
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $node = $f
+    $depth = 0
+    while ($node -ne $null -and $depth -lt 80) {
+      if ([System.Windows.Automation.Automation]::Compare($node, $wa)) { $result.focusInWindow = $true; break }
+      $node = $walker.GetParent($node)
+      $depth++
+    }
+    $val = $null
+    try {
+      $vp = $f.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+      $val = [string]$vp.Current.Value
+    } catch { $val = $null }
+    $result.focused = [ordered]@{
+      name = [string]$f.Current.Name
+      controlType = [string]$f.Current.ControlType.ProgrammaticName
+      automationId = [string]$f.Current.AutomationId
+      className = [string]$f.Current.ClassName
+      value = $val
+    }
+  }
+  try {
+    $r = $wa.Current.BoundingRectangle
+    if ($r.Width -gt 0 -and $r.Height -gt 0) {
+      $minX = $r.Left + $r.Width * 0.33
+      $maxY = $r.Top + [Math]::Max(110, $r.Height * 0.16)
+      $conds = [System.Windows.Automation.Condition[]]@(
+        [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, $CT::Text),
+        [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, $CT::Button),
+        [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, $CT::Hyperlink)
+      )
+      $or = [System.Windows.Automation.OrCondition]::new($conds)
+      $names = New-Object System.Collections.Generic.List[string]
+      foreach ($e in $wa.FindAll($TS::Descendants, $or)) {
+        $b = $e.Current.BoundingRectangle
+        if ($b.IsEmpty -or $b.Width -le 0) { continue }
+        if ($b.Left -lt $minX -or $b.Top -gt $maxY) { continue }
+        $nm = ([string]$e.Current.Name).Trim()
+        if ($nm.Length -ge 2 -and $nm.Length -le 120 -and -not $names.Contains($nm)) { $names.Add($nm) }
+        if ($names.Count -ge 25) { break }
+      }
+      $result.header = @($names)
+    }
+  } catch { }
+}
+$result | ConvertTo-Json -Compress -Depth 4
+`.trim()
+
+/** Exported for a parse-only syntax check in tests (never executed there). */
+export const WA_UIA_PROBE_SCRIPT_FOR_TESTS = WA_UIA_PROBE_SCRIPT
+
+/**
+ * Parse the probe script's JSON into a WhatsAppUiProbe, or null on anything
+ * malformed. PowerShell 5.1 can collapse a one-element array to a scalar, so a
+ * lone header string is accepted too. Exported for unit testing.
+ */
+export function parseWhatsAppUiProbe(stdout: string): WhatsAppUiProbe | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout.trim())
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  const str = (v: unknown): string => (typeof v === 'string' ? v : '')
+  const f = o.focused && typeof o.focused === 'object' ? (o.focused as Record<string, unknown>) : null
+  const header = Array.isArray(o.header)
+    ? o.header.filter((h): h is string => typeof h === 'string')
+    : typeof o.header === 'string'
+      ? [o.header]
+      : []
+  return {
+    windowFound: o.windowFound === true,
+    focusInWindow: o.focusInWindow === true,
+    focused: f
+      ? {
+          name: str(f.name),
+          controlType: str(f.controlType),
+          automationId: str(f.automationId),
+          className: str(f.className),
+          value: typeof f.value === 'string' ? f.value : null
+        }
+      : null,
+    header,
+    composerValue: typeof o.composerValue === 'string' ? o.composerValue : null
+  }
+}
+
+/**
+ * UI Automation snapshot of WhatsApp; null off Windows or on any failure.
+ *
+ * UI Automation 3 first: WhatsApp 2.24+ (WinUI 3 + WebView2) is invisible to the
+ * managed API the original probe used (measured: 8 elements vs 16,865 — see
+ * whatsappUia3.ts). The managed probe stays as the fallback for older builds or
+ * a machine where compiling the UIA3 helper fails.
+ */
+async function probeWhatsAppUi(): Promise<WhatsAppUiProbe | null> {
+  if (!IS_WIN || underUnitTest()) return null
+  try {
+    const p = parseWhatsAppUiProbe(await runPowerShellScript(WA_UIA3_SCRIPT, uia3Env('probe')))
+    if (p && p.windowFound) return p
+  } catch {
+    /* fall through to the managed probe */
+  }
+  try {
+    return parseWhatsAppUiProbe(await runPowerShellScript(WA_UIA_PROBE_SCRIPT))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * UI Automation over WhatsApp's left pane (chat list / search results), in two
+ * modes chosen by OPENUI_WA_MODE:
+ *
+ *   list — return the names of the rows, top to bottom (nothing is touched).
+ *   act  — re-read the same rows, check row OPENUI_WA_INDEX still has the name
+ *          OPENUI_WA_EXPECT (the list can change between the two calls), and
+ *          activate it with InvokePattern. When the row offers no Invoke, return
+ *          its centre so the caller can click it.
+ *
+ * Which row to open is decided in TypeScript (whatsappAutomation.pickSearchResult)
+ * so the choice is unit-tested; this script only lists and acts.
+ *
+ * The process is made DPI-aware first, so BoundingRectangle is in physical
+ * pixels — the same space nut-js clicks in from the (per-monitor DPI-aware)
+ * Electron main process. Without it a 125%/150% laptop display would get a
+ * scaled, wrong click point.
+ *
+ * Left pane: rows whose box starts left of 45% of the window width and below the
+ * title/search strip, so the open chat on the right is never matched.
+ */
+const WA_UIA_ROWS_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+  Add-Type -Namespace OpenUiWa -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
+  [void][OpenUiWa.Dpi]::SetProcessDPIAware()
+} catch { }
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$AE = [System.Windows.Automation.AutomationElement]
+$TS = [System.Windows.Automation.TreeScope]
+$CT = [System.Windows.Automation.ControlType]
+$out = [ordered]@{ status = 'no_window'; rows = @() }
+$wa = $null
+foreach ($w in $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
+  $n = [string]$w.Current.Name
+  if ($n -match '^(\\(\\d+\\)\\s*)?WhatsApp(\\s+Beta)?$') { $wa = $w; break }
+}
+if ($wa -ne $null) {
+  $r = $wa.Current.BoundingRectangle
+  $maxX = $r.Left + $r.Width * 0.45
+  $minY = $r.Top + [Math]::Min(140, $r.Height * 0.12)
+  $conds = [System.Windows.Automation.Condition[]]@(
+    [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, $CT::ListItem),
+    [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, $CT::DataItem),
+    [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, $CT::TreeItem)
+  )
+  $or = [System.Windows.Automation.OrCondition]::new($conds)
+  $rows = New-Object System.Collections.Generic.List[object]
+  foreach ($e in $wa.FindAll($TS::Descendants, $or)) {
+    $b = $e.Current.BoundingRectangle
+    if ($b.IsEmpty -or $b.Width -le 0 -or $b.Height -le 0) { continue }
+    if ($b.Left -gt $maxX -or $b.Top -lt $minY) { continue }
+    $nm = ([string]$e.Current.Name).Trim()
+    if ($nm.Length -lt 1) { continue }
+    $rows.Add([pscustomobject]@{ el = $e; name = $nm; x = [int]($b.Left + $b.Width / 2); y = [int]($b.Top + $b.Height / 2) })
+    if ($rows.Count -ge 40) { break }
+  }
+  if ($env:OPENUI_WA_MODE -eq 'act') {
+    $i = -1
+    [void][int]::TryParse([string]$env:OPENUI_WA_INDEX, [ref]$i)
+    if ($i -lt 0 -or $i -ge $rows.Count -or $rows[$i].name -ne [string]$env:OPENUI_WA_EXPECT) {
+      $out.status = 'changed'
+    } else {
+      $done = $false
+      try { $rows[$i].el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); $done = $true } catch { $done = $false }
+      if ($done) { $out.status = 'invoked' } else { $out.status = 'needs_click'; $out.x = $rows[$i].x; $out.y = $rows[$i].y }
+    }
+  } else {
+    $out.status = 'listed'
+    $out.rows = @($rows | ForEach-Object { $_.name })
+  }
+}
+$out | ConvertTo-Json -Compress -Depth 4
+`.trim()
+
+/** Exported for a parse-only syntax check in tests (never executed there). */
+export const WA_UIA_ROWS_SCRIPT_FOR_TESTS = WA_UIA_ROWS_SCRIPT
+
+/** What the rows script reported. Exported for unit testing. */
+export type WaRowsResult =
+  | { status: 'listed'; rows: string[] }
+  | { status: 'invoked' }
+  /** UIA3 helper clicked the row itself (WhatsApp in front and under the point). */
+  | { status: 'clicked' }
+  | { status: 'needs_click'; x: number; y: number }
+  /** UIA3 helper refused to click: WhatsApp not in front, or covered at the row. */
+  | { status: 'changed' | 'no_window' | 'covered' }
+
+/**
+ * Parse the rows script's JSON, or null on anything malformed. PowerShell 5.1
+ * can collapse a one-element array to a scalar, so a lone row string is
+ * accepted too. Exported for unit testing.
+ */
+export function parseWaRowsResult(stdout: string): WaRowsResult | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout.trim())
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  switch (o.status) {
+    case 'listed': {
+      const rows = Array.isArray(o.rows)
+        ? o.rows.filter((r): r is string => typeof r === 'string')
+        : typeof o.rows === 'string'
+          ? [o.rows]
+          : []
+      return { status: 'listed', rows }
+    }
+    case 'invoked':
+      return { status: 'invoked' }
+    case 'clicked':
+      return { status: 'clicked' }
+    case 'needs_click': {
+      const x = Number(o.x)
+      const y = Number(o.y)
+      return Number.isFinite(x) && Number.isFinite(y) ? { status: 'needs_click', x, y } : null
+    }
+    case 'changed':
+    case 'no_window':
+    case 'covered':
+      return { status: o.status }
+    default:
+      return null
+  }
+}
+
+/**
+ * Open the search result naming one of `names`, directly (see
+ * WhatsAppDriver.openSearchResult). Windows only; null elsewhere or on failure,
+ * which sends openWhatsAppChat down the keyboard path.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function openWhatsAppSearchResult(nut: any, names: readonly string[]): Promise<'opened' | 'no_match' | null> {
+  if (!IS_WIN || underUnitTest()) return null
+  // UIA3 first (sees WhatsApp 2.24+), then the managed script (older builds).
+  // List and act must use the SAME backend: row indices differ between them.
+  const backends: Array<{ script: string; env: (mode: 'list' | 'act', extra?: Record<string, string>) => Record<string, string> }> = [
+    { script: WA_UIA3_SCRIPT, env: (mode, extra = {}) => uia3Env(mode, extra) },
+    { script: WA_UIA_ROWS_SCRIPT, env: (mode, extra = {}) => ({ OPENUI_WA_MODE: mode, ...extra }) }
+  ]
+  try {
+    let backend: (typeof backends)[number] | null = null
+    let listed: Extract<WaRowsResult, { status: 'listed' }> | null = null
+    for (const b of backends) {
+      let r: WaRowsResult | null = null
+      try {
+        r = parseWaRowsResult(await runPowerShellScript(b.script, b.env('list')))
+      } catch {
+        r = null
+      }
+      if (r && r.status === 'listed' && r.rows.length > 0) {
+        backend = b
+        listed = r
+        break
+      }
+    }
+    if (!backend || !listed) return null
+    const idx = pickSearchResult(listed.rows, names)
+    if (idx < 0) return 'no_match'
+    const acted = parseWaRowsResult(
+      await runPowerShellScript(
+        backend.script,
+        backend.env('act', { OPENUI_WA_INDEX: String(idx), OPENUI_WA_EXPECT: listed.rows[idx] })
+      )
+    )
+    if (!acted) return null
+    // 'clicked' / 'invoked' mean "activated", not "verified": openWhatsAppChat
+    // reads the header and focus next and falls back to the keyboard if needed.
+    if (acted.status === 'clicked' || acted.status === 'invoked') return 'opened'
+    if (acted.status === 'needs_click') {
+      await nut.mouse.setPosition(new nut.Point(acted.x, acted.y))
+      await nut.mouse.leftClick()
+      return 'opened'
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Put keyboard focus in the open chat's message box (UIA3 'focus' mode) and
+ * report whether it took. Exported for unit testing of the parse.
+ */
+export function parseWaFocusResult(stdout: string): boolean | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout.trim())
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  switch ((raw as Record<string, unknown>).status) {
+    case 'focused':
+      return true
+    case 'not_focused':
+    case 'no_composer':
+    case 'covered':
+      return false
+    default:
+      return null // no_window or anything unexpected: no evidence either way
+  }
+}
+
+/** Windows only; null elsewhere or when the helper cannot run. */
+async function focusWhatsAppComposer(): Promise<boolean | null> {
+  if (!IS_WIN || underUnitTest()) return null
+  try {
+    return parseWaFocusResult(await runPowerShellScript(WA_UIA3_SCRIPT, uia3Env('focus')))
+  } catch {
+    return null
+  }
+}
+
+/** The open chat's header strip in a WhatsApp window capture (right pane, top). */
+const WA_HEADER_REGION = { left: 0.36, top: 0, width: 0.64, height: 0.13 }
+
+/** The real driver: nut-js keystrokes, UI Automation probe, tesseract fallback. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function realWhatsAppDriver(nut: any): WhatsAppDriver {
+  const keys: Record<WaKey, unknown[]> = {
+    Escape: [nut.Key.Escape],
+    Enter: [nut.Key.Enter],
+    Down: [nut.Key.Down],
+    Delete: [nut.Key.Delete],
+    'Ctrl+F': [nut.Key.LeftControl, nut.Key.F],
+    'Ctrl+A': [nut.Key.LeftControl, nut.Key.A],
+    'Shift+Enter': [nut.Key.LeftShift, nut.Key.Enter]
+  }
+  return {
+    focusApp: launchAndFocusWhatsApp,
+    press: (key) => tapKeys(nut, ...keys[key]),
+    type: async (text) => {
+      await nut.keyboard.type(text)
+    },
+    wait: delay,
+    probe: probeWhatsAppUi,
+    // OCR is a fallback only: any failure (including the packaged build's
+    // tesseract crash) reads as "unavailable", never as an answer.
+    ocrHeader: async () => {
+      try {
+        return await ocrWhatsAppCandidates(WA_HEADER_REGION)
+      } catch {
+        return null
+      }
+    },
+    ocrSearchResults: async () => {
+      // Exact result names first (UI Automation 3); OCR only as a fallback.
+      const rows = await readWhatsAppChatRows()
+      if (rows) return rows.map((r) => r.name)
+      try {
+        return await ocrWhatsAppCandidates()
+      } catch {
+        return null
+      }
+    },
+    openSearchResult: (names) => openWhatsAppSearchResult(nut, names),
+    focusComposer: () => focusWhatsAppComposer()
+  }
+}
+
+let whatsappDriverOverride: (() => WhatsAppDriver) | null = null
+
+/** Tests only: replace the native WhatsApp driver with a simulated one. */
+export function setWhatsAppDriverForTests(factory: (() => WhatsAppDriver) | null): void {
+  whatsappDriverOverride = factory
+}
+
+function whatsappDriver(): WhatsAppDriver {
+  return whatsappDriverOverride ? whatsappDriverOverride() : realWhatsAppDriver(loadNut())
 }
 
 /**
@@ -1506,14 +1983,20 @@ async function ocrWhatsAppCandidates(region?: {
 }): Promise<string[]> {
   const windowPng = await captureWhatsAppWindowPng()
   if (!windowPng) {
-    throw new Error(
+    throw new WhatsAppReadError(
+      'no_window',
       'Could not find a capturable WhatsApp window. Make sure WhatsApp Desktop is open and not minimized.'
     )
   }
   // A failed crop falls back to the whole WINDOW, never the whole screen — the
   // degraded case is still scoped to WhatsApp.
   const pngBuffer = region ? ((await cropPngRegion(windowPng, region)) ?? windowPng) : windowPng
-  const text = await ocrImage(pngBuffer, configuredOcrLang())
+  let text: string
+  try {
+    text = await ocrImage(pngBuffer, configuredOcrLang())
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'ocr_failed', 'The screen-text reader (OCR) failed')
+  }
 
   const seen = new Set<string>()
   const candidates: string[] = []
@@ -1571,15 +2054,27 @@ export function scoreContactCandidates(contact: string, lines: string[]): Contac
  *
  * Fails closed by construction: any OCR/capture error is swallowed into an
  * unresolved result (empty candidates), never a guessed selection.
+ *
+ * `propagateReadErrors` is for the READ paths (summaries): there "could not
+ * read the screen" and "no such chat" mean different things to the user, so a
+ * capture/OCR failure is rethrown as a WhatsAppReadError instead of being
+ * folded into "unresolved". It still never guesses a selection.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function resolveWhatsAppContact(contact: string, nut: any): Promise<ContactResolution> {
+async function resolveWhatsAppContact(
+  contact: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  nut: any,
+  opts: { propagateReadErrors?: boolean } = {}
+): Promise<ContactResolution> {
   await launchAndFocusWhatsApp()
   await searchWhatsAppFor(contact, nut)
   try {
-    const lines = await ocrWhatsAppCandidates()
+    // Exact result names first (UI Automation 3); OCR only as a fallback.
+    const rows = await readWhatsAppChatRows()
+    const lines = rows ? rows.map((r) => r.name) : await ocrWhatsAppCandidates()
     return scoreContactCandidates(contact, lines)
-  } catch {
+  } catch (err) {
+    if (opts.propagateReadErrors) throw asWhatsAppReadError(err, 'ocr_failed', 'Could not read WhatsApp search results')
     return { resolved: null, candidates: [] }
   }
 }
@@ -1625,13 +2120,28 @@ async function open_whatsapp_chat(args: Record<string, unknown>): Promise<ToolRe
   }
 
   try {
-    const nut = loadNut()
-    await openWhatsAppChatViaKeyboard(contact, nut)
+    const result = await openWhatsAppChatVerified(whatsappDriver(), contact, whatsappTimings())
+    if (result.status === 'wrong_chat') {
+      return {
+        ok: false,
+        error:
+          `I couldn't open the chat with "${contact}" — searching WhatsApp opened "${result.shown}" instead. ` +
+          `Tell me the exact name as it appears in WhatsApp.`
+      }
+    }
+    if (result.status === 'not_found') {
+      return { ok: false, error: `I couldn't open the chat with "${contact}" — ${result.reason}` }
+    }
+    const name = result.shown ?? result.searched
     return {
       ok: true,
       output:
-        `Opened WhatsApp and searched for "${contact}", then opened the top matching chat. ` +
-        `If the wrong chat opened or none did, tell me the contact's exact name as it appears in WhatsApp.`
+        result.confidence === 'confirmed'
+          ? `Opened your WhatsApp chat with "${name}".`
+          : result.confidence === 'chat_open'
+            ? `Opened a WhatsApp chat after searching for "${result.searched}" (I couldn't read its name back to double-check).`
+            : `Searched WhatsApp for "${result.searched}" and opened the top result, but I couldn't confirm on screen ` +
+              `that the chat opened — please check WhatsApp.`
     }
   } catch (err) {
     const stderr = (err as { stderr?: string }).stderr?.trim()
@@ -1709,11 +2219,12 @@ async function send_whatsapp_message(args: Record<string, unknown>): Promise<Too
     : ''
 
   try {
-    const nut = loadNut()
+    const driver = whatsappDriver()
+    const timings = whatsappTimings()
     let target = resolvedContact
 
     if (!target) {
-      const resolution = await resolveWhatsAppContact(contact, nut)
+      const resolution = await resolveWhatsAppContactVerified(driver, contact, timings, scoreContactCandidates)
       if (resolution.resolved) {
         target = resolution.resolved
       } else {
@@ -1721,45 +2232,50 @@ async function send_whatsapp_message(args: Record<string, unknown>): Promise<Too
         // into whatever happened to be selected, and ask the user to pick —
         // even the single-fallback (literal contact name) case still requires
         // an explicit click, never an automatic send.
-        await tapKeys(nut, nut.Key.Escape)
+        await driver.press('Escape')
         const choices = resolution.candidates.length > 0 ? resolution.candidates : [contact]
+        // OCR not running at all (it has crashed in the packaged app) is not
+        // "several chats match": say so, so a one-option picker reads as a
+        // check of the name rather than a riddle.
+        const label = resolution.ocrUnavailable
+          ? `I couldn't read WhatsApp's search results to double-check "${contact}". Send to the top WhatsApp result for this name?`
+          : `Which WhatsApp chat did you mean by "${contact}"?`
         return {
           ok: false,
           error: `Could not confidently find a single WhatsApp chat for "${contact}".`,
-          needsConfirmation: {
-            kind: 'choice',
-            label: `Which WhatsApp chat did you mean by "${contact}"?`,
-            choices
-          }
+          needsConfirmation: { kind: 'choice', label, choices }
         }
       }
     }
 
-    // Confirmed phase: re-search the exact resolved/picked string — deterministic,
-    // since it's now a literal match against what's on screen.
-    await launchAndFocusWhatsApp()
-    await searchWhatsAppFor(target, nut)
-    await openTopWhatsAppSearchResult(nut)
-
-    // The chat is open and the composer is focused; give it a beat to settle so
-    // the first keystrokes are not swallowed by the focus transition.
-    await delay(600)
-
-    // Type the message. Split on newlines and use Shift+Enter for each break so a
-    // multi-line message is composed in full, never submitted early.
-    const lines = message.replace(/\r\n/g, '\n').split('\n')
-    for (let i = 0; i < lines.length; i++) {
-      if (i > 0) await tapKeys(nut, nut.Key.LeftShift, nut.Key.Enter)
-      if (lines[i]) await nut.keyboard.type(lines[i])
+    // Confirmed phase: open the exact resolved/picked name, VERIFY the chat
+    // opened, type, send with one Enter, and check it left the message box.
+    // Every failure after the search step is a loud error, never "Sent".
+    const sent = await sendWhatsAppMessageVerified(driver, target, message, timings)
+    if (sent.status === 'not_opened') {
+      const why =
+        sent.open.status === 'wrong_chat' ? `searching WhatsApp opened "${sent.open.shown}" instead.` : sent.open.reason
+      return {
+        ok: false,
+        error:
+          `I couldn't open the chat with "${target}" — ${why} Nothing was sent. ` +
+          `Ask the user for the exact chat name as it appears in WhatsApp.`
+      }
     }
-    await delay(300)
-
-    // Send with a single Enter.
-    await tapKeys(nut, nut.Key.Enter)
-
+    if (sent.status === 'not_sent') {
+      return {
+        ok: false,
+        error:
+          `I opened the WhatsApp chat with "${target}" but couldn't send: ${sent.reason}. ` +
+          `Do not retry automatically — ask the user to check WhatsApp first.`
+      }
+    }
     return {
       ok: true,
-      output: `Sent your WhatsApp message to "${target}".`
+      output: sent.confirmed
+        ? `Sent your WhatsApp message to "${sent.open.shown ?? target}".`
+        : `Sent your WhatsApp message to "${target}" (typed it and pressed Enter; I couldn't confirm it on screen, ` +
+          `so the user may want to glance at WhatsApp). The request is complete — do not send it again.`
     }
   } catch (err) {
     const stderr = (err as { stderr?: string }).stderr?.trim()
@@ -2167,10 +2683,63 @@ export function isWhatsAppChrome(line: string): boolean {
  * throws — returns [] if WhatsApp isn't focusable, accessibility is missing, or
  * OCR fails — so a background poll can never crash on a bad frame.
  */
+/** One chat-list row as the UIA3 'chats' mode reports it. */
+export interface WaChatRow {
+  name: string
+  unread: number
+  preview: string
+}
+
+/** Parse the UIA3 'chats' output, or null when unreadable. Exported for unit testing. */
+export function parseWaChatsResult(stdout: string): WaChatRow[] | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout.trim())
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  if (o.status !== 'chats') return null
+  const list = Array.isArray(o.chats) ? o.chats : o.chats && typeof o.chats === 'object' ? [o.chats] : []
+  const rows: WaChatRow[] = []
+  for (const c of list) {
+    if (!c || typeof c !== 'object') continue
+    const r = c as Record<string, unknown>
+    const name = typeof r.name === 'string' ? r.name.trim() : ''
+    if (!name) continue
+    rows.push({
+      name,
+      unread: typeof r.unread === 'number' && r.unread > 0 ? Math.floor(r.unread) : 0,
+      preview: typeof r.preview === 'string' ? r.preview : ''
+    })
+  }
+  return rows
+}
+
+/**
+ * WhatsApp's chat list (or filtered search results) as structured rows through
+ * UI Automation 3: exact names, WhatsApp's own unread counts, previews.
+ * Verified on the owner's 2.2646. Windows only; null when unavailable, which
+ * sends the caller to the screenshot + OCR path.
+ */
+async function readWhatsAppChatRows(): Promise<WaChatRow[] | null> {
+  if (!IS_WIN || underUnitTest()) return null
+  try {
+    const rows = parseWaChatsResult(await runPowerShellScript(WA_UIA3_SCRIPT, uia3Env('chats')))
+    return rows && rows.length > 0 ? rows : null
+  } catch {
+    return null
+  }
+}
+
 export async function readWhatsAppUnreadSenders(): Promise<string[]> {
   if (!checkAccessibility()) return []
   try {
     await launchAndFocusWhatsApp()
+    // Exact rows first: WhatsApp's own "N unread messages" label, no OCR.
+    const rows = await readWhatsAppChatRows()
+    if (rows) return rows.filter((r) => r.unread > 0).map((r) => defangIncoming(r.name))
     // Scoped to the chat-LIST column, not the whole window. The open
     // conversation to the right re-renders between polls, and every line it
     // draws would otherwise ENTER the candidate set and read as a new sender.
@@ -2236,6 +2805,56 @@ async function cropPngRegion(
  * only ever a SUGGESTION the user reviews before sending. Never throws — returns
  * empty text on any failure.
  */
+/**
+ * Parse the UIA3 'read' output: the open chat's messages, oldest first, or null
+ * when nothing could be read (so the caller falls back to OCR). Exported for
+ * unit testing.
+ */
+export function parseWaReadResult(stdout: string): string[] | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout.trim())
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  if (o.status !== 'read') return null
+  const msgs = Array.isArray(o.messages)
+    ? o.messages.filter((m): m is string => typeof m === 'string' && m.trim() !== '')
+    : typeof o.messages === 'string'
+      ? [o.messages]
+      : []
+  return msgs.length > 0 ? msgs : null
+}
+
+/**
+ * The open chat's messages as exact text through UI Automation 3 (verified on
+ * the owner's WhatsApp 2.2646: message text lives in the raw view). Windows
+ * only; null when unavailable, which sends the caller to screenshot + OCR.
+ */
+async function readOpenWhatsAppChatText(): Promise<string[] | null> {
+  if (!IS_WIN || underUnitTest()) return null
+  try {
+    return parseWaReadResult(await runPowerShellScript(WA_UIA3_SCRIPT, uia3Env('read')))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Open a chat for READING with the same verified flow send_whatsapp_message
+ * uses (exact search row through UI Automation, header check, keyboard only as
+ * a fallback). True only when the chat is known to be open: confirmed by its
+ * header, or a message box is focused. Replaces search + blind Down/Enter,
+ * which on WhatsApp 2.2646 left the read pointed at whatever chat was already
+ * open (measured on the owner's machine).
+ */
+async function openWhatsAppChatForRead(contact: string): Promise<boolean> {
+  const result = await openWhatsAppChatVerified(whatsappDriver(), contact, whatsappTimings())
+  return result.status === 'opened' && result.confidence !== 'unverified'
+}
+
 export async function readWhatsAppChatText(
   name: string
 ): Promise<{ fullText: string; recentContext: string[] }> {
@@ -2268,9 +2887,15 @@ export async function readWhatsAppChatText(
 
     // Phase 2: re-search the CONFIRMED string and open it, mirroring
     // send_whatsapp_message's second phase.
-    await searchWhatsAppFor(resolution.resolved, nut)
-    await openTopWhatsAppSearchResult(nut)
+    if (!(await openWhatsAppChatForRead(resolution.resolved))) return { fullText: '', recentContext: [] }
     await delay(600)
+
+    // Exact text first (UI Automation 3); screenshot + OCR only as a fallback.
+    const exact = await readOpenWhatsAppChatText()
+    if (exact) {
+      const recentExact = exact.slice(-6).map(defangIncoming)
+      return { fullText: recentExact[recentExact.length - 1], recentContext: recentExact }
+    }
 
     // Window-scoped for the same reason the chat-list reader is: OCR'ing the
     // whole desktop here would splice unrelated on-screen text into the message
@@ -2324,60 +2949,128 @@ async function captureWhatsAppPanes(): Promise<{
   }
 }
 
+/** The permission failure, worded for the user. Only reachable on macOS. */
+function whatsAppPermissionError(): WhatsAppReadError {
+  return new WhatsAppReadError(
+    'permission',
+    'OpenUI does not have the Accessibility permission it needs to read WhatsApp ' +
+      '(System Settings → Privacy & Security → Accessibility).'
+  )
+}
+
+/** Bring WhatsApp forward, turning a launch/focus failure into a typed one. */
+async function focusWhatsAppForRead(): Promise<void> {
+  try {
+    await launchAndFocusWhatsApp()
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'no_window', 'Could not open or focus WhatsApp Desktop')
+  }
+}
+
+/** Capture the two panes, or throw a typed reason — never a silent null. */
+async function captureWhatsAppPanesForRead(): Promise<NonNullable<Awaited<ReturnType<typeof captureWhatsAppPanes>>>> {
+  let panes: Awaited<ReturnType<typeof captureWhatsAppPanes>>
+  try {
+    panes = await captureWhatsAppPanes()
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'unreadable', 'Could not capture the WhatsApp window')
+  }
+  if (!panes) {
+    throw new WhatsAppReadError(
+      'no_window',
+      'Could not find a capturable WhatsApp window. Make sure WhatsApp Desktop is open and not minimised.'
+    )
+  }
+  return panes
+}
+
+/** OCR one pane, turning an engine failure into a typed one. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function ocrWhatsAppPane(pane: any): Promise<Awaited<ReturnType<typeof ocrImageLines>>> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const Jimp = require('jimp') as any
+  let png: Buffer
+  try {
+    png = await pane.getBufferAsync(Jimp.MIME_PNG)
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'unreadable', 'Could not encode the WhatsApp capture')
+  }
+  try {
+    return await ocrImageLines(png, configuredOcrLang())
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'ocr_failed', 'The screen-text reader (OCR) failed')
+  }
+}
+
 /**
  * The chats WhatsApp's list is showing, each marked unread or not by its green
  * badge. Reads the screen only — nothing is opened, so nothing is marked read.
- * Never throws: [] when WhatsApp cannot be focused or captured.
+ *
+ * THROWS a WhatsAppReadError when the screen could not be read (no permission,
+ * no window, OCR failure). It used to return [] for all of those, and the
+ * summary reported that [] as an empty inbox — see WhatsAppReadError. Returns
+ * [] only when the read worked and no chat rows could be made out.
  */
 export async function readWhatsAppChatList(): Promise<ListedChat[]> {
-  if (!checkAccessibility()) return []
-  try {
-    await launchAndFocusWhatsApp()
-    await delay(400)
-    const panes = await captureWhatsAppPanes()
-    if (!panes) return []
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const Jimp = require('jimp') as any
-    const lines = await ocrImageLines(await panes.list.getBufferAsync(Jimp.MIME_PNG), configuredOcrLang())
-    // Everything down to the filter chips ("All", "Unread 183") is header; the
-    // green "All" chip would otherwise read as an unread badge.
-    const chip = lines.find((l) => /\bunread\b|^all\b/i.test(l.text))
-    const headerBottom = chip ? chip.y1 + 4 : Math.round(panes.list.bitmap.height * 0.25)
-    const chats = parseChatList(lines, findBadgeRows(panes.list.bitmap, headerBottom), headerBottom)
-    // Chat names and previews are written by other people: defang both.
-    return chats.map((c) => ({ ...c, name: defangIncoming(c.name), preview: defangIncoming(c.preview) }))
-  } catch {
-    return []
+  if (!checkAccessibility()) throw whatsAppPermissionError()
+  await focusWhatsAppForRead()
+  await delay(400)
+  // Exact rows first (UI Automation 3); screenshot + OCR only as a fallback.
+  const rows = await readWhatsAppChatRows()
+  if (rows) {
+    return rows.map((r) => ({ name: defangIncoming(r.name), preview: defangIncoming(r.preview), unread: r.unread > 0 }))
   }
+  const panes = await captureWhatsAppPanesForRead()
+  const lines = await ocrWhatsAppPane(panes.list)
+  // Everything down to the filter chips ("All", "Unread 183") is header; the
+  // green "All" chip would otherwise read as an unread badge.
+  const chip = lines.find((l) => /\bunread\b|^all\b/i.test(l.text))
+  const headerBottom = chip ? chip.y1 + 4 : Math.round(panes.list.bitmap.height * 0.25)
+  const chats = parseChatList(lines, findBadgeRows(panes.list.bitmap, headerBottom), headerBottom)
+  // Chat names and previews are written by other people: defang both.
+  return chats.map((c) => ({ ...c, name: defangIncoming(c.name), preview: defangIncoming(c.preview) }))
 }
 
 /**
  * Open one WhatsApp chat (verified, like send_whatsapp_message) and read the
  * visible conversation, oldest line first. For summaries: the conversation pane
- * only, up to `maxLines` lines. Never throws: [] when the contact can't be
- * matched unambiguously or WhatsApp can't be read.
+ * only, up to `maxLines` lines.
+ *
+ * Returns [] when the contact cannot be matched unambiguously (the chat was not
+ * found — nothing was opened). THROWS a WhatsAppReadError when WhatsApp itself
+ * could not be read, so the summary can say "couldn't read" instead of "nothing
+ * from them".
  */
 export async function readWhatsAppConversation(name: string, maxLines = 40): Promise<string[]> {
-  if (!checkAccessibility()) return []
+  if (!checkAccessibility()) throw whatsAppPermissionError()
+  let nut: ReturnType<typeof loadNut>
   try {
-    const nut = loadNut()
-    const resolution = await resolveWhatsAppContact(name, nut)
-    if (!resolution.resolved) return []
-    await searchWhatsAppFor(resolution.resolved, nut)
-    await openTopWhatsAppSearchResult(nut)
-    await delay(800)
-    const panes = await captureWhatsAppPanes()
-    if (!panes) return []
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const Jimp = require('jimp') as any
-    const lines = await ocrImageLines(
-      await panes.conversation.getBufferAsync(Jimp.MIME_PNG),
-      configuredOcrLang()
-    )
-    return conversationLines(lines).slice(-maxLines).map(defangIncoming)
-  } catch {
-    return []
+    nut = loadNut()
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'no_window', 'Keyboard automation is unavailable')
   }
+  let resolution: ContactResolution
+  try {
+    resolution = await resolveWhatsAppContact(name, nut, { propagateReadErrors: true })
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'no_window', 'Could not search WhatsApp')
+  }
+  if (!resolution.resolved) return []
+  let opened = false
+  try {
+    opened = await openWhatsAppChatForRead(resolution.resolved)
+  } catch (err) {
+    throw asWhatsAppReadError(err, 'no_window', 'Could not open the WhatsApp chat')
+  }
+  // Not provably open: reading now would read whichever chat was on screen.
+  if (!opened) return []
+  await delay(800)
+  // Exact text first (UI Automation 3); screenshot + OCR only as a fallback.
+  const exact = await readOpenWhatsAppChatText()
+  if (exact) return exact.slice(-maxLines).map(defangIncoming)
+  const panes = await captureWhatsAppPanesForRead()
+  const lines = await ocrWhatsAppPane(panes.conversation)
+  return conversationLines(lines).slice(-maxLines).map(defangIncoming)
 }
 
 /**
@@ -3299,10 +3992,40 @@ async function find_email_thread(args: Record<string, unknown>): Promise<ToolRes
   if (candidates.length === 0) {
     return { ok: true, output: `No email threads found matching "${query}".` }
   }
-  const lines = candidates.map(
-    (c) => `threadId=${c.threadId} subject="${c.subject}" to="${c.to}" date="${c.date}"`
+  return { ok: true, output: formatEmailCandidates(candidates, result.skipped ?? 0) }
+}
+
+/**
+ * find_email_thread's output. Carries who each message is FROM and Gmail's
+ * preview of it: this tool is the only Gmail read in the `email` tool group, so
+ * "read my emails" / "any new emails?" answer from it. It used to print only
+ * subject, `to` (the user's own address, for anything they received) and date,
+ * so the model had no sender and no content and filled both in. The RFC
+ * Message-ID and the "Re:" hint are printed because a threaded reply needs both
+ * (send_email's inReplyTo and subject) and nothing else supplies them. Senders,
+ * subjects and previews were written by other people, so they sit inside the
+ * untrusted-content markers (which the send guards also read).
+ */
+export function formatEmailCandidates(candidates: EmailThreadCandidate[], skipped = 0): string {
+  const lines = candidates.map((c) => {
+    const parts = [
+      `threadId=${c.threadId}`,
+      `from="${c.from}"`,
+      `to="${c.to}"`,
+      `date="${c.date}"`,
+      `subject="${c.subject}"`
+    ]
+    if (c.rfcMessageId) parts.push(`messageId=${c.rfcMessageId}`)
+    parts.push(`preview="${c.snippet.replace(/\s+/g, ' ').trim()}"`)
+    return `- ${parts.join(' ')}`
+  })
+  const partial =
+    skipped > 0 ? `\n(${skipped} more matching message(s) could not be opened — this list is incomplete.)` : ''
+  return (
+    `Found ${candidates.length} message(s). To reply in-thread, pass its threadId, inReplyTo=<its messageId> ` +
+    `and subject "Re: <its subject>" to send_email.${partial}\n` +
+    wrapUntrustedMessages('Gmail', lines.join('\n'))
   )
-  return { ok: true, output: `Found ${candidates.length} thread(s):\n${lines.join('\n')}` }
 }
 
 /**
@@ -3747,12 +4470,16 @@ async function read_screen(
     // so the user understands the coarser result is a free-tier limit, not a
     // bug. The renderer (LocalAIStatus) shows a dismissible one-line hint.
     notifyOcrFallback()
+    // The upgrade note only exists while there is something to upgrade to. With
+    // paid plans off it told the model its plan lacked a feature, and the model
+    // repeated that to the user as a plan limitation in a build with no plans.
+    const upgradeNote = arePaidPlansEnabled()
+      ? `\n\nNote: For precise UI-element coordinates, screen analysis with Claude Vision ` +
+        `requires a Pro subscription. Consider recommending an upgrade if OCR is insufficient.`
+      : ''
     return {
       ok: true,
-      output:
-        `Screen OCR text:\n${defangPageText(text)}\n\n` +
-        `Note: For precise UI-element coordinates, screen analysis with Claude Vision ` +
-        `requires a Pro subscription. Consider recommending an upgrade if OCR is insufficient.`
+      output: `Screen OCR text:\n${defangPageText(text)}${upgradeNote}`
     }
   } catch (err) {
     return {
@@ -6542,7 +7269,8 @@ export const toolSchemas: ToolSchema[] = [
       'Prefer this over browser_navigate when the user asks to OPEN something they think of as an app — ' +
       '"open my email", "open my calendar", "open Spotify" mean the app on this machine ' +
       '(e.g. appName "Mail" / "Outlook" / "Calendar"), not a web page. Reach for browser_navigate only ' +
-      'when the user names a website or URL, or asks for something that exists only on the web.',
+      'when the user names a website or URL, or asks for something that exists only on the web. ' +
+      'It only opens: to message someone or open their chat, use send_whatsapp_message / open_whatsapp_chat.',
     parameters: {
       type: 'object',
       properties: { appName: { type: 'string', description: 'The application name to open.' } },
@@ -6695,7 +7423,8 @@ export const toolSchemas: ToolSchema[] = [
         },
         inReplyTo: {
           type: 'string',
-          description: 'The Message-Id being replied to, from find_email_thread, when following up.'
+          description:
+            'The messageId ("<…@…>") printed by find_email_thread for the message being replied to, when following up.'
         }
       },
       required: ['to', 'body']
@@ -6732,9 +7461,10 @@ export const toolSchemas: ToolSchema[] = [
     name: 'find_email_thread',
     description:
       'Search recent Gmail messages for a thread to follow up on, e.g. "find my email to the ' +
-      'recruiter at Acme" before sending a follow-up. Returns up to 5 candidate threads with their ' +
-      'threadId, subject, recipient, and date — pass the right threadId into send_email to reply into ' +
-      'that same conversation. Read-only; does not send anything.',
+      'recruiter at Acme" before sending a follow-up, or "is:unread" to see new mail. Returns up to 5 ' +
+      'messages with sender, recipient, date, subject, a short preview, threadId and messageId — to reply ' +
+      'into that conversation pass threadId, inReplyTo=messageId and subject "Re: <subject>" to send_email. ' +
+      'Read-only; does not send anything.',
     parameters: {
       type: 'object',
       properties: {
@@ -6936,8 +7666,8 @@ export const toolSchemas: ToolSchema[] = [
     name: 'read_screen',
     description:
       'Capture the primary display as a PNG and analyse its contents. ' +
-      'On pro/enterprise tiers, sends the image to Claude Vision which returns a description of every visible UI element with its approximate X,Y coordinates. ' +
-      'On the free tier, runs Tesseract OCR locally and returns the extracted text. ' +
+      'Where cloud vision is enabled, sends the image to Claude Vision which returns a description of every visible UI element with its approximate X,Y coordinates. ' +
+      'Otherwise runs Tesseract OCR locally and returns the extracted text. ' +
       'Call this before move_mouse()/left_click() when the target element has no automation API ' +
       '(e.g. browser tabs, VS Code extension panels, web apps). ' +
       'macOS requires Screen Recording permission in System Settings → Privacy & Security.',
@@ -6949,7 +7679,7 @@ export const toolSchemas: ToolSchema[] = [
       'GENERALISED visual fallback: run a screenshot → decide → act loop to accomplish a goal in ANY app or website that has no dedicated tool. ' +
       'It repeatedly captures the screen, asks a vision model for the next click/type, and executes it — you do NOT hand-drive read_screen/move_mouse/left_click for these. ' +
       'Use this ONLY when no purpose-built tool fits: prefer open_app, browser_* , control_calendar, and the github/figma tools when they cover the task (they are faster and more reliable). ' +
-      'Requires a Pro or Enterprise subscription (uses cloud vision).',
+      'Uses cloud vision: each step sends a screenshot to the vision model.',
     parameters: {
       type: 'object',
       properties: {
@@ -7027,7 +7757,7 @@ export const toolSchemas: ToolSchema[] = [
       'current page until a goal is met. Use it when CSS selectors are unreliable (canvas editors, messy SPAs, ' +
       'cookie-wall overlays, complex upload dialogs) — try browser_click/browser_fill_input FIRST; they are faster. ' +
       'Sensitive steps (payments, passwords, account changes, sending messages) always pause for the user’s confirmation. ' +
-      'Requires a Pro or Enterprise subscription (uses cloud vision).',
+      'Uses cloud vision: each step sends a screenshot to the vision model.',
     parameters: {
       type: 'object',
       properties: {
@@ -7211,7 +7941,7 @@ export const toolSchemas: ToolSchema[] = [
     description:
       'Research a topic on the open web and return a consolidated, cited set of source excerpts. ' +
       'Call connect_browser first. This runs a search, opens the top results in the connected browser, ' +
-      'and reads each page — no API key or Pro subscription needed. It is READ-ONLY: it never clicks, ' +
+      'and reads each page — no API key needed. It is READ-ONLY: it never clicks, ' +
       'types, or submits anything, so use it for gathering facts, comparing sources, and answering ' +
       '"look this up / research / find out about…" questions. Prefer it over browser_navigate + ' +
       'browser_extract_text when you need to read SEVERAL sources. After it returns, write the answer ' +
@@ -7682,23 +8412,26 @@ export async function executeTool(
     return { ok: false, error: CODING_DISABLED_MESSAGE }
   }
 
-  // Tier gate FIRST: if the tool is out of the caller's tier, deny it up front
+  // Build capability gate, also before approval: the screen-control loops run on
+  // the cloud vision service, which a local-only build (paid plans and cloud both
+  // off) does not use. The answer is the same for every account and never names
+  // a plan — see toolTiers.ts for why this is not a tier question.
+  if (!toolCapabilityAvailable(name)) {
+    return {
+      ok: false,
+      error:
+        `"${name}" (screen control) is not available in this version of OpenUI yet. ` +
+        `Use the app's dedicated tools instead, or tell the user it can't be done here yet.`
+    }
+  }
+
+  // Tier gate next: if the tool is out of the caller's tier, deny it up front
   // rather than prompting the user to approve an action they cannot actually run
   // (e.g. a free user should be told computer_use needs Pro, not asked to Allow
-  // it and only then be refused). This runs before the HITL gate below.
+  // it and only then be refused). This runs before the HITL gate below. With
+  // paid plans off toolAllowedForTier is always true, so no plan refuses a tool.
   const requiredTier = TIER_TOOL_REQUIREMENTS[name]
   if (requiredTier && !toolAllowedForTier(name, context.tier)) {
-    // With paid plans switched off there is nothing to upgrade to, so the
-    // refusal says the feature is not available yet instead of selling Pro.
-    // These tools need the cloud vision service, which this build does not run.
-    if (!arePaidPlansEnabled()) {
-      return {
-        ok: false,
-        error:
-          `"${name}" (screen control) is not available in this version of OpenUI yet. ` +
-          `Use the app's dedicated tools instead, or tell the user it can't be done here yet.`
-      }
-    }
     return {
       ok: false,
       tierRequired: requiredTier,
@@ -7708,6 +8441,12 @@ export async function executeTool(
         `Please let the user know they need to upgrade to use this feature.`
     }
   }
+
+  // A numeric Telegram chat_id ({"chat_id": 123456789}) is turned into the
+  // string the schema declares BEFORE the approval card: otherwise the user
+  // clicked Allow and only then validateArgs refused it ("must be a string"),
+  // so the send never happened and the model asked for a second approval.
+  args = normalizeTelegramArgs(name, args)
 
   // A send with no recipient is refused before it is offered for approval: the
   // model has emitted {"to": ""} for "email my manager", and a confirmation card

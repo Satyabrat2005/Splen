@@ -49,8 +49,20 @@ import {
   SUBSCRIPTION_SERVICES,
   parseKeyCombo,
   pickWhatsAppWindowSource,
-  isWhatsAppChrome
+  isWhatsAppChrome,
+  formatEmailCandidates,
+  setWhatsAppDriverForTests,
+  setNativeInputLoaderForTests,
+  parseWhatsAppUiProbe,
+  parseWaFocusResult,
+  parseWaReadResult,
+  parseWaChatsResult,
+  WA_UIA_PROBE_SCRIPT_FOR_TESTS,
+  parseWaRowsResult,
+  WA_UIA_ROWS_SCRIPT_FOR_TESTS
 } from './tools'
+import { SimulatedWhatsApp } from './whatsappSim.testutil'
+import { execFileSync } from 'node:child_process'
 import {
   grantApp,
   revokeApp,
@@ -58,6 +70,20 @@ import {
   setOsConsentDirForTests
 } from './osConsent'
 import { RECIPIENT_KEYS, missingRecipientError } from './sendGuards'
+
+// computer_use / browser_vision_act run on cloud vision, so a local-only build
+// (paid plans and cloud both off) refuses them before any of their own screens.
+// The screens tested here must hold wherever the tools CAN run, so this file
+// runs with the capability on. The local-build refusal is asserted with the
+// flag cleared (see toolTiers.test.ts and the paid-plans-off case below).
+const savedCloudFlag = process.env.OPENUI_ENABLE_CLOUD
+beforeAll(() => {
+  process.env.OPENUI_ENABLE_CLOUD = '1'
+})
+afterAll(() => {
+  if (savedCloudFlag === undefined) delete process.env.OPENUI_ENABLE_CLOUD
+  else process.env.OPENUI_ENABLE_CLOUD = savedCloudFlag
+})
 
 const IS_WIN = process.platform === 'win32'
 const IS_MAC = process.platform === 'darwin'
@@ -436,12 +462,18 @@ describe('browser tools — require an approved connect_browser first', () => {
 
   it('with paid plans off, a screen-control refusal never tells the user to upgrade', async () => {
     delete process.env.OPENUI_ENABLE_PAID_PLANS
-    for (const tool of ['computer_use', 'browser_vision_act']) {
-      const r = await executeTool(tool, { goal: 'x' }, { tier: 'free', bypassHitl: true })
-      expect(r).toMatchObject({ ok: false })
-      expect((r as { tierRequired?: string }).tierRequired).toBeUndefined()
-      expect((r as { error: string }).error).toMatch(/not available in this version/i)
-      expect((r as { error: string }).error).not.toMatch(/upgrade|subscription|pro\b/i)
+    // The local-only build: cloud off too, so the tools are not available at all.
+    delete process.env.OPENUI_ENABLE_CLOUD
+    try {
+      for (const tool of ['computer_use', 'browser_vision_act']) {
+        const r = await executeTool(tool, { goal: 'x' }, { tier: 'free', bypassHitl: true })
+        expect(r).toMatchObject({ ok: false })
+        expect((r as { tierRequired?: string }).tierRequired).toBeUndefined()
+        expect((r as { error: string }).error).toMatch(/not available in this version/i)
+        expect((r as { error: string }).error).not.toMatch(/upgrade|subscription|pro\b/i)
+      }
+    } finally {
+      process.env.OPENUI_ENABLE_CLOUD = '1'
     }
   })
 
@@ -486,6 +518,221 @@ describe('send_whatsapp_message', () => {
     expect(open.description).toMatch(/nothing to say/i)
     expect(open.description).toMatch(/you MUST call send_whatsapp_message/i)
     expect(open.description).toMatch(/sends nothing/i)
+  })
+})
+
+// ── WhatsApp open/send end to end, against a SIMULATED WhatsApp ───────────────
+// Owner's packaged-build report: "opening whatsapp, searching the name, but
+// can't open the chat or can't send messages", and OCR (tesseract.js) crashes
+// in the packaged app. These run the real tool functions through executeTool
+// with the native driver swapped for whatsappSim.testutil — no real desktop,
+// app or account is touched.
+describe('WhatsApp open/send through executeTool (simulated WhatsApp)', () => {
+  let wa: SimulatedWhatsApp
+  // SAFETY: vi.mock cannot intercept tools.ts's require() of nut-js, so the
+  // real keyboard driver is guarded twice: loadNut() refuses under vitest, and
+  // here the loader is a spy that throws. Every test asserts it never ran —
+  // proof that only the simulated driver received keystrokes.
+  const nutLoader = vi.fn(() => {
+    throw new Error('BLOCKED: real nut-js requested in a unit test')
+  })
+  beforeEach(() => {
+    nutLoader.mockClear()
+    setNativeInputLoaderForTests(nutLoader)
+    wa = new SimulatedWhatsApp(['Ashu Kumar', 'Mom', 'Family', 'Study Group'])
+    setWhatsAppDriverForTests(() => wa)
+  })
+  afterEach(() => {
+    expect(nutLoader).not.toHaveBeenCalled()
+    setWhatsAppDriverForTests(null)
+    setNativeInputLoaderForTests(null)
+  })
+
+  it('the keyboard guard intercepts: with no simulated driver the real one is refused before any key or launch', async () => {
+    setWhatsAppDriverForTests(null)
+    const r = (await executeTool('open_whatsapp_chat', { contact: 'Mom' }, { tier: 'free', bypassHitl: true })) as {
+      ok: boolean
+      error?: string
+    }
+    expect(r.ok).toBe(false)
+    expect(r.error).toMatch(/BLOCKED: real nut-js/)
+    expect(nutLoader).toHaveBeenCalledTimes(1)
+    nutLoader.mockClear() // the one deliberate call; keeps the afterEach invariant
+    // And without the spy, loadNut itself refuses under vitest. Hard stop first
+    // if the env marker the guard relies on were ever missing.
+    expect(process.env.VITEST).toBeTruthy()
+    if (!process.env.VITEST) return
+    setNativeInputLoaderForTests(null)
+    const r2 = (await executeTool('open_whatsapp_chat', { contact: 'Mom' }, { tier: 'free', bypassHitl: true })) as {
+      ok: boolean
+      error?: string
+    }
+    expect(r2.error).toMatch(/Refusing to load the real nut-js/)
+  })
+
+  it('contact found → waits for approval (no keystroke before it) → opens → sends', async () => {
+    const pending = await executeTool('send_whatsapp_message', { contact: 'Ashu Kumar', message: 'hi' }, { tier: 'free' })
+    expect(pending).toMatchObject({ status: 'pending_approval', tool: 'send_whatsapp_message' })
+    expect(wa.log).toEqual([]) // nothing happened in WhatsApp before the click
+
+    // The agent loop re-runs with bypassHitl only after the user clicks Allow.
+    const r = await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Ashu Kumar', message: 'hi' },
+      { tier: 'free', bypassHitl: true }
+    )
+    expect(r).toEqual({ ok: true, output: 'Sent your WhatsApp message to "Ashu Kumar".' })
+    expect(wa.sent).toEqual([{ to: 'Ashu Kumar', text: 'hi' }])
+  })
+
+  it('group: sends to a group chat the same way', async () => {
+    const r = await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Study Group', message: 'meeting at 5' },
+      { tier: 'free', bypassHitl: true }
+    )
+    expect(r).toMatchObject({ ok: true })
+    expect(wa.sent).toEqual([{ to: 'Study Group', text: 'meeting at 5' }])
+  })
+
+  it('not found: the picker re-run fails LOUDLY with "couldn\'t open the chat" and sends nothing', async () => {
+    const first = (await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Zoya', message: 'hello' },
+      { tier: 'free', bypassHitl: true }
+    )) as { ok: boolean; needsConfirmation?: { kind: string; choices?: string[] } }
+    expect(first.ok).toBe(false)
+    expect(first.needsConfirmation).toMatchObject({ kind: 'choice', choices: ['Zoya'] })
+
+    const r = (await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Zoya', message: 'hello', resolvedContact: 'Zoya' },
+      { tier: 'free', bypassHitl: true }
+    )) as { ok: boolean; error?: string }
+    expect(r.ok).toBe(false)
+    expect(r.error).toMatch(/I couldn't open the chat with "Zoya"/)
+    expect(r.error).toMatch(/Nothing was sent/)
+    expect(wa.sent).toEqual([])
+  })
+
+  it('OCR unavailable: the picker says why, and after the pick the keyboard path opens and sends', async () => {
+    wa.ocr = false
+    const first = (await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Mom', message: 'running late' },
+      { tier: 'free', bypassHitl: true }
+    )) as { ok: boolean; needsConfirmation?: { kind: string; label?: string; choices?: string[] } }
+    expect(first.needsConfirmation).toMatchObject({ kind: 'choice', choices: ['Mom'] })
+    expect(first.needsConfirmation?.label).toMatch(/couldn't read WhatsApp's search results/)
+    expect(wa.sent).toEqual([])
+
+    const r = await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Mom', message: 'running late', resolvedContact: 'Mom' },
+      { tier: 'free', bypassHitl: true }
+    )
+    expect(r).toMatchObject({ ok: true })
+    expect(wa.sent).toEqual([{ to: 'Mom', text: 'running late' }])
+  })
+
+  it('send that does not leave the box is reported as NOT sent, with a do-not-retry instruction', async () => {
+    wa.enterSends = false
+    const r = (await executeTool(
+      'send_whatsapp_message',
+      { contact: 'Mom', message: 'hi', resolvedContact: 'Mom' },
+      { tier: 'free', bypassHitl: true }
+    )) as { ok: boolean; error?: string }
+    expect(r.ok).toBe(false)
+    expect(r.error).toMatch(/couldn't send/)
+    expect(r.error).toMatch(/Do not retry/)
+  })
+
+  it('open_whatsapp_chat: opens a found chat, and a missing one is an error, never a silent success', async () => {
+    const ok = await executeTool('open_whatsapp_chat', { contact: 'Family' }, { tier: 'free', bypassHitl: true })
+    expect(ok).toEqual({ ok: true, output: 'Opened your WhatsApp chat with "Family".' })
+
+    const missing = (await executeTool('open_whatsapp_chat', { contact: 'Zoya' }, { tier: 'free', bypassHitl: true })) as {
+      ok: boolean
+      error?: string
+    }
+    expect(missing.ok).toBe(false)
+    expect(missing.error).toMatch(/I couldn't open the chat with "Zoya"/)
+  })
+})
+
+describe('parseWhatsAppUiProbe + the UI Automation probe script', () => {
+  it('parses the probe JSON, including PowerShell 5.1\'s scalar-for-one-element arrays', () => {
+    const p = parseWhatsAppUiProbe(
+      JSON.stringify({
+        windowFound: true,
+        focusInWindow: true,
+        focused: { name: 'Type a message', controlType: 'ControlType.Edit', automationId: '', className: '', value: '' },
+        header: 'Mom'
+      })
+    )
+    expect(p).toMatchObject({ windowFound: true, focusInWindow: true, header: ['Mom'] })
+    expect(p?.focused?.value).toBe('')
+    expect(parseWhatsAppUiProbe('not json')).toBeNull()
+    expect(parseWhatsAppUiProbe('[]')).toBeNull()
+  })
+
+  // PARSE-ONLY syntax check on Windows: the script is handed to PowerShell's
+  // parser and never executed, so nothing on the real desktop is read.
+  it.skipIf(!IS_WIN)('the probe script parses as valid PowerShell (not executed)', () => {
+    const out = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '$e=$null; $t=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:OPENUI_PS_SRC,[ref]$t,[ref]$e); $e.Count'
+      ],
+      { env: { ...process.env, OPENUI_PS_SRC: WA_UIA_PROBE_SCRIPT_FOR_TESTS }, encoding: 'utf8' }
+    )
+    expect(out.trim()).toBe('0')
+  })
+})
+
+describe('parseWaRowsResult + the UI Automation rows script', () => {
+  it('parses each status, including a one-row list collapsed to a scalar', () => {
+    expect(parseWaRowsResult(JSON.stringify({ status: 'listed', rows: ['Chats', 'Mom'] }))).toEqual({
+      status: 'listed',
+      rows: ['Chats', 'Mom']
+    })
+    expect(parseWaRowsResult(JSON.stringify({ status: 'listed', rows: 'Mom' }))).toEqual({ status: 'listed', rows: ['Mom'] })
+    expect(parseWaRowsResult(JSON.stringify({ status: 'invoked', rows: [] }))).toEqual({ status: 'invoked' })
+    expect(parseWaRowsResult(JSON.stringify({ status: 'needs_click', x: 120, y: 340 }))).toEqual({
+      status: 'needs_click',
+      x: 120,
+      y: 340
+    })
+    expect(parseWaRowsResult(JSON.stringify({ status: 'changed' }))).toEqual({ status: 'changed' })
+    expect(parseWaRowsResult(JSON.stringify({ status: 'no_window', rows: [] }))).toEqual({ status: 'no_window' })
+    // UIA3 helper: it clicks the row itself, or refuses when WhatsApp is covered.
+    expect(parseWaRowsResult(JSON.stringify({ status: 'clicked' }))).toEqual({ status: 'clicked' })
+    expect(parseWaRowsResult(JSON.stringify({ status: 'covered' }))).toEqual({ status: 'covered' })
+  })
+
+  it('rejects malformed output instead of guessing', () => {
+    expect(parseWaRowsResult('not json')).toBeNull()
+    expect(parseWaRowsResult('[]')).toBeNull()
+    expect(parseWaRowsResult(JSON.stringify({ status: 'needs_click', x: 'a', y: 1 }))).toBeNull()
+    expect(parseWaRowsResult(JSON.stringify({ status: 'weird' }))).toBeNull()
+  })
+
+  // PARSE-ONLY syntax check on Windows: never executed, nothing on the desktop is read.
+  it.skipIf(!IS_WIN)('the rows script parses as valid PowerShell (not executed)', () => {
+    const out = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '$e=$null; $t=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:OPENUI_PS_SRC,[ref]$t,[ref]$e); $e.Count'
+      ],
+      { env: { ...process.env, OPENUI_PS_SRC: WA_UIA_ROWS_SCRIPT_FOR_TESTS }, encoding: 'utf8' }
+    )
+    expect(out.trim()).toBe('0')
   })
 })
 
@@ -1216,3 +1463,111 @@ describe('computer_use — destructive goal screen', () => {
     expect((r as { needsConfirmation?: { kind: string } }).needsConfirmation?.kind).not.toBe('sensitive-action')
   })
 })
+
+// ── Telegram numeric ids reach the approval card already normalised ──────────
+// list_telegram_chats prints `id: 123456789`; a model writes it as a number.
+// validateArgs runs after approval, so this used to refuse the send only AFTER
+// the user clicked Allow ("chat_id" must be a string) — nothing was sent.
+describe('executeTool — numeric Telegram chat_id', () => {
+  it('offers the card with a string chat_id', async () => {
+    const r = await executeTool('send_telegram_message', { chat_id: 123456789, text: 'hi' }, { tier: 'free' })
+    expect(r).toMatchObject({ status: 'pending_approval', args: { chat_id: '123456789', text: 'hi' } })
+  })
+
+  it('passes validation once approved (reaches the tool, not "Invalid arguments")', async () => {
+    const prev = process.env.TELEGRAM_BOT_TOKEN
+    delete process.env.TELEGRAM_BOT_TOKEN
+    try {
+      const r = await executeTool(
+        'send_telegram_message',
+        { chat_id: 123456789, text: 'hi' },
+        { tier: 'free', bypassHitl: true }
+      )
+      expect(r).toMatchObject({ ok: false })
+      expect((r as { error?: string }).error).not.toMatch(/Invalid arguments/)
+      expect((r as { error?: string }).error).toMatch(/bot token/i)
+    } finally {
+      if (prev !== undefined) process.env.TELEGRAM_BOT_TOKEN = prev
+    }
+  })
+})
+
+// ── find_email_thread output: enough to read mail and reply in-thread ─────────
+describe('formatEmailCandidates', () => {
+  const c = {
+    threadId: 't1',
+    messageId: 'gm-internal',
+    subject: 'Offer',
+    to: 'me@x.com',
+    date: 'Tue, 24 Nov 2026 10:00:00 +0000',
+    from: 'Ashu <ashu@acme.com>',
+    snippet: 'Can you   start\nMonday?',
+    rfcMessageId: '<CAabc@mail.gmail.com>'
+  }
+
+  it('prints the sender, preview and RFC Message-ID inside untrusted markers', () => {
+    const out = formatEmailCandidates([c])
+    expect(out).toContain('from="Ashu <ashu@acme.com>"')
+    expect(out).toContain('preview="Can you start Monday?"')
+    expect(out).toContain('messageId=<CAabc@mail.gmail.com>')
+    expect(out).toMatch(/inReplyTo=<its messageId>/)
+    expect(out).toMatch(/⟦UNTRUSTED MESSAGE CONTENT from Gmail[\s\S]*from="Ashu[\s\S]*⟦END UNTRUSTED MESSAGE CONTENT⟧/)
+    expect(out).not.toContain('gm-internal')
+  })
+
+  it('says when the list is incomplete', () => {
+    expect(formatEmailCandidates([c], 3)).toMatch(/3 more matching message\(s\) could not be opened/)
+    expect(formatEmailCandidates([c])).not.toMatch(/could not be opened/)
+  })
+})
+
+describe('parseWaFocusResult', () => {
+  it('maps the helper statuses to focused / not focused / unknown', () => {
+    expect(parseWaFocusResult(JSON.stringify({ status: 'focused' }))).toBe(true)
+    expect(parseWaFocusResult(JSON.stringify({ status: 'not_focused' }))).toBe(false)
+    expect(parseWaFocusResult(JSON.stringify({ status: 'no_composer' }))).toBe(false)
+    expect(parseWaFocusResult(JSON.stringify({ status: 'covered' }))).toBe(false)
+    expect(parseWaFocusResult(JSON.stringify({ status: 'no_window', windowFound: false }))).toBeNull()
+    expect(parseWaFocusResult('not json')).toBeNull()
+    expect(parseWaFocusResult('[]')).toBeNull()
+  })
+})
+
+describe('parseWaReadResult', () => {
+  it('returns the messages oldest first, or null so the caller falls back to OCR', () => {
+    expect(parseWaReadResult(JSON.stringify({ status: 'read', messages: ['[21:03] hi', '[21:04] call me'] }))).toEqual([
+      '[21:03] hi',
+      '[21:04] call me'
+    ])
+    expect(parseWaReadResult(JSON.stringify({ status: 'read', messages: '[21:03] hi' }))).toEqual(['[21:03] hi'])
+    expect(parseWaReadResult(JSON.stringify({ status: 'read', messages: [] }))).toBeNull()
+    expect(parseWaReadResult(JSON.stringify({ status: 'no_chat' }))).toBeNull()
+    expect(parseWaReadResult('not json')).toBeNull()
+  })
+})
+
+describe('parseWaChatsResult', () => {
+  it('keeps names, WhatsApp unread counts and previews; drops nameless rows', () => {
+    expect(
+      parseWaChatsResult(
+        JSON.stringify({
+          status: 'chats',
+          chats: [
+            { name: 'Mom', unread: 3, preview: 'call me' },
+            { name: '  ', unread: 1, preview: 'x' },
+            { name: 'Office', unread: 0, preview: 'ok' }
+          ]
+        })
+      )
+    ).toEqual([
+      { name: 'Mom', unread: 3, preview: 'call me' },
+      { name: 'Office', unread: 0, preview: 'ok' }
+    ])
+    expect(parseWaChatsResult(JSON.stringify({ status: 'chats', chats: { name: 'Mom', unread: 2, preview: '' } }))).toEqual([
+      { name: 'Mom', unread: 2, preview: '' }
+    ])
+    expect(parseWaChatsResult(JSON.stringify({ status: 'no_window' }))).toBeNull()
+    expect(parseWaChatsResult('nope')).toBeNull()
+  })
+})
+

@@ -186,6 +186,10 @@ export default function SettingsModal({
   const [slackToken, setSlackToken] = useState('')
   const [slackStored, setSlackStored] = useState('')
   const [slackSaved, setSlackSaved] = useState(false)
+  // What Slack confirmed for the pasted token (verifySlackToken), or its error.
+  const [slackWho, setSlackWho] = useState<string | null>(null)
+  const [slackError, setSlackError] = useState<string | null>(null)
+  const [slackBusy, setSlackBusy] = useState(false)
   // Cloud AI (bring-your-own-key): an Anthropic key plus an explicit routing
   // toggle. BOTH are required before any turn leaves the machine — the key is
   // capability, the toggle is intent (see shouldRouteToCloud in models.ts).
@@ -212,7 +216,7 @@ export default function SettingsModal({
   const [gmailConnected, setGmailConnected] = useState(false)
   const [gmailConnecting, setGmailConnecting] = useState(false)
   const [gmailMessage, setGmailMessage] = useState('')
-  // This build ships OpenUI's own Google client: Connect needs no Client ID.
+  // This build ships Splen's own Google client: Connect needs no Client ID.
   const [gmailBuiltIn, setGmailBuiltIn] = useState(false)
   const [gmailOwnClient, setGmailOwnClient] = useState(false)
   // Google Drive — same shared OAuth client as Calendar/Gmail, own refresh token
@@ -391,10 +395,14 @@ export default function SettingsModal({
     window.openui
       .listMemories()
       .then((rows) => {
-        if (!cancelled) {
-          setMemories(rows)
-          setMemoriesState('ready')
+        if (cancelled) return
+        // Anything but a list is a failed read, never a crash of the panel.
+        if (!Array.isArray(rows)) {
+          setMemoriesState('failed')
+          return
         }
+        setMemories(rows)
+        setMemoriesState('ready')
       })
       .catch(() => {
         if (!cancelled) setMemoriesState('failed')
@@ -533,14 +541,25 @@ export default function SettingsModal({
   }
 
   const saveSlackToken = (): void => {
+    const token = slackToken.trim()
+    if (!token || token === slackStored || slackBusy) return
+    setSlackBusy(true)
+    setSlackError(null)
     void window.openui
-      .setSetting('slack_token', slackToken.trim())
-      .then(() => {
-        setSlackStored(slackToken.trim())
-        setSlackSaved(true)
-        window.setTimeout(() => setSlackSaved(false), 1500)
+      .slackConnect(token)
+      .then((result) => {
+        if (result.ok) {
+          setSlackStored(token)
+          setSlackWho(`${result.team} as ${result.user}`)
+          setSlackSaved(true)
+          window.setTimeout(() => setSlackSaved(false), 1500)
+        } else {
+          setSlackWho(null)
+          setSlackError(result.error)
+        }
       })
-      .catch(() => {})
+      .catch(() => setSlackError('Could not check the token. Try again.'))
+      .finally(() => setSlackBusy(false))
   }
 
   // Persist a whole WhatsApp auto-reply config change (the main process
@@ -760,6 +779,8 @@ export default function SettingsModal({
         removeKeys(['slack_token'], () => {
           setSlackStored('')
           setSlackToken('')
+          setSlackWho(null)
+          setSlackError(null)
         })
     },
     gcalClientId.trim() && {
@@ -1141,7 +1162,7 @@ export default function SettingsModal({
                         name="Slack"
                         sub="Read, search and send messages"
                         Icon={Hash}
-                        status={slackStored ? 'Token saved' : 'Not connected'}
+                        status={slackBusy ? 'Checking…' : slackWho ? `Connected to ${slackWho}` : slackStored ? 'Token saved' : 'Not connected'}
                         ok={Boolean(slackStored)}
                         open={openChannel === 'slack'}
                         onToggle={() => toggleChannel('slack')}
@@ -1158,11 +1179,15 @@ export default function SettingsModal({
                           value={slackToken}
                           onChange={(e) => setSlackToken(e.target.value)}
                           onBlur={saveSlackToken}
+                          onKeyDown={(e) => { if (e.key === 'Enter') saveSlackToken() }}
                           placeholder="xoxb-…"
                           aria-label="Slack token"
                           autoComplete="off"
                           spellCheck={false}
                         />
+                        {slackError && (
+                          <p className="ou-set-error" role="alert">{slackError}</p>
+                        )}
                       </ChannelRow>
                     </div>
                   </Group>
@@ -1337,7 +1362,7 @@ export default function SettingsModal({
             <div className="ou-settings-grow">
               <div className="ou-settings-label">Cloud AI</div>
               <div className="ou-settings-desc">
-                By default OpenUI runs entirely on your local model — nothing leaves this machine.
+                By default Splen runs entirely on your local model — nothing leaves this machine.
                 Turn this on to route turns to a frontier Claude model instead, using your own
                 Anthropic key. Local stays the fallback if the cloud call fails.
               </div>
@@ -1379,7 +1404,7 @@ export default function SettingsModal({
           <div className="ou-settings-grow">
             <div className="ou-settings-label">AI Improvement</div>
             <div className="ou-settings-desc">
-              OpenUI learns from your usage patterns to improve its responses over time. No data
+              Splen learns from your usage patterns to improve its responses over time. No data
               leaves your machine — improvement happens locally.
             </div>
           </div>
@@ -1398,7 +1423,7 @@ export default function SettingsModal({
             {figmaSaved && <span className="ou-settings-saved">Saved</span>}
           </div>
           <div className="ou-settings-desc" style={{ marginBottom: 8 }}>
-            Paste a personal access token to let OpenUI review your Figma designs, export their
+            Paste a personal access token to let Splen review your Figma designs, export their
             design tokens, and build frames as code. Create one at figma.com → Settings → Security →
             Personal access tokens. Read-only access is enough. Stored locally on this device.
           </div>
@@ -1446,7 +1471,7 @@ export default function SettingsModal({
             {githubSaved && <span className="ou-settings-saved">Saved</span>}
           </div>
           <div className="ou-settings-desc" style={{ marginBottom: 8 }}>
-            Paste a personal access token with &quot;repo&quot; scope to let OpenUI create repos,
+            Paste a personal access token with &quot;repo&quot; scope to let Splen create repos,
             push code, and open pull requests for you. Create one at github.com → Settings →
             Developer settings → Personal access tokens. Stored locally on this device.
           </div>
@@ -1472,7 +1497,7 @@ export default function SettingsModal({
             </span>
           </div>
           <div className="ou-settings-desc" style={{ marginBottom: 8 }}>
-            Lets OpenUI email calendar invites and attach Google Meet links. Uses the same Google
+            Lets Splen email calendar invites and attach Google Meet links. Uses the same Google
             OAuth Client ID and Secret entered under Gmail (enable the Google Calendar API on that
             project), then click Connect.
           </div>
@@ -1498,7 +1523,7 @@ export default function SettingsModal({
           <div className="ou-settings-grow">
             <div className="ou-settings-label">Local calendar automation</div>
             <div className="ou-settings-desc">
-              Lets OpenUI create, cancel and reschedule events directly in Calendar.app (macOS) or
+              Lets Splen create, cancel and reschedule events directly in Calendar.app (macOS) or
               Outlook (Windows) instead of Google Calendar. <strong style={{ color: 'var(--ou-text)' }}>Off by
               default</strong> — cancelling/rescheduling on these backends is new and has not yet been
               verified against a real calendar app, and a mistake could cancel or move the wrong
@@ -1522,9 +1547,9 @@ export default function SettingsModal({
             </span>
           </div>
           <div className="ou-settings-desc" style={{ marginBottom: 8 }}>
-            Lets OpenUI upload, download and share files in Drive. Uses the same Google OAuth Client
+            Lets Splen upload, download and share files in Drive. Uses the same Google OAuth Client
             ID and Secret entered under Gmail (enable the Drive API on that same
-            project). Requests only the narrow drive.file scope — access to files OpenUI creates or
+            project). Requests only the narrow drive.file scope — access to files Splen creates or
             you open with it, never your whole Drive.
           </div>
           <div className="ou-settings-btnrow" style={{ marginTop: 0 }}>

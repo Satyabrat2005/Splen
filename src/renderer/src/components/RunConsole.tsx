@@ -10,6 +10,7 @@ import { useUpdater } from '../hooks/useUpdater'
 import { formatBytes } from '../lib/formatBytes'
 import { poseForRuns, POSE_CAPTION, DONE_LINGER_MS } from '../lib/buddyPose'
 import SplenBuddy from './SplenBuddy'
+import ErrorBoundary from './ErrorBoundary'
 
 /**
  * RunConsole — the Splen home screen.
@@ -118,7 +119,7 @@ export default function RunConsole({
   historyOpen = false,
   onHistoryChange
 }: RunConsoleProps): JSX.Element {
-  const { tasks, beginTask, focusTask } = useTaskActivity()
+  const { tasks, beginTask, focusTask, settleTask } = useTaskActivity()
   const { tier } = useAuth()
   const { updateState, appVersion, checkForUpdates } = useUpdater()
 
@@ -214,6 +215,8 @@ export default function RunConsole({
   const [modes, setModes] = useState<Record<string, Mode>>({})
   const [, setTick] = useState(0)
   const pose = poseForRuns(runs, modes, Date.now())
+  // "Done! What's next?" under a run that just failed reads as a success.
+  const caption = pose === 'done' && runs[0]?.status === 'failed' ? 'That one didn’t go through.' : POSE_CAPTION[pose]
   useEffect(() => {
     if (pose !== 'done') return
     const id = window.setTimeout(() => setTick((t) => t + 1), DONE_LINGER_MS)
@@ -226,10 +229,17 @@ export default function RunConsole({
       if (!text || isBusy()) return
       setModes((m) => ({ ...m, [text]: mode }))
       // The same send path as before: beginTask opens the run, chat() runs it.
-      beginTask(text, 'chat')
-      void window.openui.chat(text, tier).catch(() => {})
+      const id = beginTask(text, 'chat')
+      // Close the card ourselves when main will never report on it; otherwise it
+      // stays "in progress" and New chat / Send are disabled for good.
+      void window.openui.chat(text, tier).then(
+        (started) => {
+          if (started === false) settleTask(id, 'Splen was still busy with another request, so this one did not start. Try again in a moment.')
+        },
+        () => settleTask(id, 'That message could not be sent to Splen. Try again.')
+      )
     },
-    [beginTask, tier, mode]
+    [beginTask, settleTask, tier, mode]
   )
 
   const startRun = useCallback(() => {
@@ -490,7 +500,7 @@ export default function RunConsole({
             <div className="ou-sp-dock">
               <div className="ou-sp-dock-status">
                 <SplenBuddy pose={pose} />
-                <span className="ou-sp-greeting small" aria-live="polite">{POSE_CAPTION[pose]}</span>
+                <span className="ou-sp-greeting small" aria-live="polite">{caption}</span>
               </div>
               {modelStrip}
               {composer}
@@ -504,8 +514,8 @@ export default function RunConsole({
                 {greeting()}<span className="ou-sp-display-dot">.</span>
               </h1>
               <p className="ou-sp-lede" aria-live="polite">
-                <span className="ou-sp-greeting">{POSE_CAPTION[pose]}</span>{' '}
-                Ask about your WhatsApp, Gmail and Telegram, or have Splen reply for you.
+                <span className="ou-sp-greeting">{caption}</span>{' '}
+                Ask about your WhatsApp, Gmail, Telegram and Slack, or have Splen reply for you.
               </p>
             </div>
             {modelStrip}
@@ -532,14 +542,18 @@ export default function RunConsole({
       </main>
 
       {settingsAt && (
-        <SettingsModal
-          initialSection={settingsAt.section}
-          initialChannel={settingsAt.channel}
-          onClose={() => setSettingsAt(null)}
-          appVersion={appVersion}
-          updateStatus={updateState.status}
-          onCheckForUpdates={checkForUpdates}
-        />
+        // Its own boundary: a broken Settings section must never take the chat
+        // screen down with it (it did, via the whole "Run console" boundary).
+        <ErrorBoundary label="Settings" compact>
+          <SettingsModal
+            initialSection={settingsAt.section}
+            initialChannel={settingsAt.channel}
+            onClose={() => setSettingsAt(null)}
+            appVersion={appVersion}
+            updateStatus={updateState.status}
+            onCheckForUpdates={checkForUpdates}
+          />
+        </ErrorBoundary>
       )}
       {historyOpen && (
         <div className="ou-rc-history-drawer">

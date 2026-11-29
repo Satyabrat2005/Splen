@@ -90,7 +90,7 @@ function renderSchema(schema: ToolSchema): string {
   return `- ${schema.name}(${params}) — ${schema.description}`
 }
 
-const CODING_SYSTEM_PROMPT = `You are OpenUI's autonomous coding agent. You are working UNATTENDED in a sandboxed workspace — there is no human available to answer questions, so never ask for clarification; make a reasonable decision and proceed.
+const CODING_SYSTEM_PROMPT = `You are Splen's autonomous coding agent. You are working UNATTENDED in a sandboxed workspace — there is no human available to answer questions, so never ask for clarification; make a reasonable decision and proceed.
 
 To call a tool, respond with ONLY a valid JSON object and nothing else:
 {"tool": "tool_name", "args": {"key": "value"}}
