@@ -118,7 +118,7 @@ export default function RunConsole({
   historyOpen = false,
   onHistoryChange
 }: RunConsoleProps): JSX.Element {
-  const { tasks, beginTask, focusTask } = useTaskActivity()
+  const { tasks, beginTask, focusTask, settleTask } = useTaskActivity()
   const { tier } = useAuth()
   const { updateState, appVersion, checkForUpdates } = useUpdater()
 
@@ -226,10 +226,17 @@ export default function RunConsole({
       if (!text || isBusy()) return
       setModes((m) => ({ ...m, [text]: mode }))
       // The same send path as before: beginTask opens the run, chat() runs it.
-      beginTask(text, 'chat')
-      void window.openui.chat(text, tier).catch(() => {})
+      const id = beginTask(text, 'chat')
+      // Close the card ourselves when main will never report on it; otherwise it
+      // stays "in progress" and New chat / Send are disabled for good.
+      void window.openui.chat(text, tier).then(
+        (started) => {
+          if (started === false) settleTask(id, 'Splen was still busy with another request, so this one did not start. Try again in a moment.')
+        },
+        () => settleTask(id, 'That message could not be sent to Splen. Try again.')
+      )
     },
-    [beginTask, tier, mode]
+    [beginTask, settleTask, tier, mode]
   )
 
   const startRun = useCallback(() => {

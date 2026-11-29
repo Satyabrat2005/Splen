@@ -15,13 +15,15 @@ const activity: {
   waitingCount: number
   beginTask: ReturnType<typeof vi.fn>
   focusTask: ReturnType<typeof vi.fn>
+  settleTask: ReturnType<typeof vi.fn>
 } = {
   tasks: [],
   focusedId: null,
   runningCount: 0,
   waitingCount: 0,
   beginTask: vi.fn(),
-  focusTask: vi.fn()
+  focusTask: vi.fn(),
+  settleTask: vi.fn()
 }
 vi.mock('../context/TaskActivityContext', () => ({
   useTaskActivity: () => activity
@@ -75,6 +77,7 @@ beforeEach(() => {
   activity.waitingCount = 0
   activity.beginTask = vi.fn()
   activity.focusTask = vi.fn()
+  activity.settleTask = vi.fn()
   ;(window as unknown as { openui: Record<string, unknown> }).openui = {
     listWorkflows: vi.fn(() => Promise.resolve([])),
     getSetting: vi.fn(() => Promise.resolve(undefined)),
@@ -203,6 +206,40 @@ describe('RunConsole — a chat thread, like any chat app', () => {
     expect(newChat.disabled).toBe(true)
     fireEvent.keyDown(window, { key: 'n', ctrlKey: true })
     expect(api().clearHistory).not.toHaveBeenCalled()
+  })
+
+  // The "New chat does nothing" bug: a turn main refused (or a failed request)
+  // left its card "in progress" forever, so New chat and Send stayed disabled.
+  it('closes its own card when main refuses the turn, so New chat is not stuck', async () => {
+    activity.beginTask = vi.fn(() => 'card-1')
+    api().chat = vi.fn(() => Promise.resolve(false))
+    render(<RunConsole />)
+    const box = screen.getByLabelText('Describe a task or ask a question')
+    fireEvent.change(box, { target: { value: 'what did mom say?' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await waitFor(() => expect(activity.settleTask).toHaveBeenCalledWith('card-1', expect.stringMatching(/busy/)))
+  })
+
+  it('closes its own card when the request fails outright', async () => {
+    activity.beginTask = vi.fn(() => 'card-2')
+    api().chat = vi.fn(() => Promise.reject(new Error('ipc down')))
+    render(<RunConsole />)
+    const box = screen.getByLabelText('Describe a task or ask a question')
+    fireEvent.change(box, { target: { value: 'summarise my day' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await waitFor(() => expect(activity.settleTask).toHaveBeenCalledWith('card-2', expect.any(String)))
+  })
+
+  it('leaves the card to main when the turn started normally', async () => {
+    activity.beginTask = vi.fn(() => 'card-3')
+    api().chat = vi.fn(() => Promise.resolve(true))
+    render(<RunConsole />)
+    const box = screen.getByLabelText('Describe a task or ask a question')
+    fireEvent.change(box, { target: { value: 'hello' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await waitFor(() => expect(api().chat).toHaveBeenCalled())
+    await Promise.resolve()
+    expect(activity.settleTask).not.toHaveBeenCalled()
   })
 
   it('reopening a recent chat shows its saved messages and loads it as context', async () => {

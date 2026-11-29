@@ -75,6 +75,82 @@ export interface WhatsAppDriver {
   ocrHeader(): Promise<string[] | null>
   /** OCR of the search results, or null when OCR is unavailable. */
   ocrSearchResults(): Promise<string[] | null>
+  /**
+   * Open the search result whose row names one of `names`, directly (UI
+   * Automation Invoke, or a click on that exact row), instead of pressing
+   * Down/Enter and hoping the top row is the right one.
+   *
+   * 'opened'   — a matching row was found and activated.
+   * 'no_match' — the result rows were readable but none named the chat.
+   * null       — not available (not Windows, no UI Automation, script failed).
+   *
+   * Optional: a driver without it uses the keyboard path only.
+   */
+  openSearchResult?(names: readonly string[]): Promise<'opened' | 'no_match' | null>
+  /**
+   * Put keyboard focus in the open chat's message box and check it took.
+   * Needed because on WhatsApp 2.2646 a chat opened from search leaves focus on
+   * a pane, so typed text would go nowhere (measured on the owner's machine).
+   *
+   * true  — the focused element is now the message box.
+   * false — UI Automation works but the message box could not be focused
+   *         (no chat open, WhatsApp covered, focus did not move).
+   * null  — not available; the caller keeps its older checks.
+   */
+  focusComposer?(): Promise<boolean | null>
+}
+
+// ── Picking the right search result ───────────────────────────────────────────
+
+/**
+ * Rows in WhatsApp's left pane that are section titles or filter chips, never a
+ * chat. WhatsApp Desktop 2.24+ (the WebView2 build) shows filter chips under the
+ * search box, and a keyboard Down can land on them instead of the first chat —
+ * one reason the Down/Enter path "types the name but never opens the chat".
+ */
+const RESULT_CHROME_RE =
+  /^(chats|messages|contacts|groups in common|other contacts|all|unread|favou?rites|groups|archived|search results?|no (chats|results)( found)?\b.*|looking for chats.*|searching.*)$/i
+
+/**
+ * Index of the search-result row that names one of `names`, or -1.
+ *
+ * Score per row (best wins; ties go to the row nearest the top, which is where
+ * WhatsApp lists chats before message hits):
+ *   4 — the row is exactly the name
+ *   3 — the row starts with the name, then more text (time, last message)
+ *   2 — every word of the name appears among the row's first words
+ * A row must score at least 2. Message-search hits ("Mom: running late")
+ * usually also start with the name, but they are listed BELOW the chats, so
+ * the top-most tie is the chat itself.
+ */
+export function pickSearchResult(rows: readonly string[], names: readonly string[]): number {
+  const targets = [...new Set(names.map(normName).filter((t) => t.length >= 2))]
+  let best = -1
+  let bestScore = 0
+  rows.forEach((raw, i) => {
+    const row = raw.trim()
+    if (!row || RESULT_CHROME_RE.test(row)) return
+    const r = normName(row)
+    if (r.length < 2) return
+    const rWords = r.split(' ')
+    let score = 0
+    for (const t of targets) {
+      const tWords = t.split(' ')
+      let s = 0
+      if (r === t) s = 4
+      else if (r.startsWith(t + ' ')) s = 3
+      else {
+        const head = rWords.slice(0, tWords.length + 3)
+        if (tWords.every((w) => head.includes(w))) s = 2
+      }
+      if (s > score) score = s
+    }
+    if (score >= 2 && score > bestScore) {
+      best = i
+      bestScore = score
+    }
+  })
+  return best
 }
 
 export interface WhatsAppTimings {
@@ -284,13 +360,36 @@ export async function openWhatsAppChat(
   for (const query of variants) {
     tried.push(query)
     await searchWhatsApp(driver, query, t)
-    // Wait for the list to settle before Down: Down into an empty, still-loading
-    // list highlights nothing and the Enter after it opens nothing.
+    // Wait for the list to settle: acting on an empty, still-loading list opens
+    // nothing.
     await driver.wait(t.selectMs)
-    await driver.press('Down')
-    await driver.wait(t.selectMs)
-    await driver.press('Enter')
-    await driver.wait(t.selectMs)
+
+    // Preferred: open the row that names the chat, directly. This does not
+    // depend on what Down/Enter do in this WhatsApp build (filter chips, a
+    // message hit ranked above the chat), which is how the keyboard path ends
+    // up "typing the name but never opening the chat".
+    let openedDirectly = false
+    if (driver.openSearchResult) {
+      let direct: 'opened' | 'no_match' | null = null
+      try {
+        direct = await driver.openSearchResult(names)
+      } catch {
+        direct = null
+      }
+      if (direct === 'opened') {
+        openedDirectly = true
+        await driver.wait(t.selectMs)
+      }
+    }
+
+    // Fallback (no UI Automation, or no row matched): the keyboard path. The
+    // checks below still stop a wrong or unopened chat from receiving a send.
+    if (!openedDirectly) {
+      await driver.press('Down')
+      await driver.wait(t.selectMs)
+      await driver.press('Enter')
+      await driver.wait(t.selectMs)
+    }
 
     let state = await readChatState(driver, names)
     if (state.focus === 'search' || state.focus === 'list') {
@@ -412,9 +511,24 @@ export async function sendWhatsAppMessage(
   const open = await openWhatsAppChat(driver, contact, t)
   if (open.status !== 'opened') return { status: 'not_opened', open }
 
-  // The composer has focus; let the chat-open transition finish so the first
-  // keystrokes are not swallowed.
+  // Let the chat-open transition finish so the first keystrokes are not
+  // swallowed, then put the cursor in the message box explicitly.
   await driver.wait(600)
+  let composerFocused: boolean | null = null
+  if (driver.focusComposer) {
+    try {
+      composerFocused = await driver.focusComposer()
+    } catch {
+      composerFocused = null
+    }
+    if (composerFocused === false) {
+      return {
+        status: 'not_sent',
+        open,
+        reason: 'I opened the chat but could not put the cursor in its message box, so I typed and sent nothing'
+      }
+    }
+  }
   const lines = message.replace(/\r\n/g, '\n').split('\n')
   for (let i = 0; i < lines.length; i++) {
     if (i > 0) await driver.press('Shift+Enter')
@@ -440,6 +554,17 @@ export async function sendWhatsAppMessage(
       status: 'not_sent',
       open,
       reason: 'the text went into WhatsApp’s search box instead of the message box, so I cleared it and sent nothing'
+    }
+  }
+  // Focus on something that is not a text box (a pane, a button) means the text
+  // is not in the message box: pressing Enter would send nothing and we would
+  // wrongly report "sent", or Enter would activate whatever has focus. And when
+  // the message box was focused on purpose, an unreadable focus is no better.
+  if (beforeFocus === 'other' || (composerFocused === true && beforeFocus === 'unknown')) {
+    return {
+      status: 'not_sent',
+      open,
+      reason: 'the cursor left the message box while I was typing, so I did not press Enter'
     }
   }
   if (beforeFocus === 'outside') {

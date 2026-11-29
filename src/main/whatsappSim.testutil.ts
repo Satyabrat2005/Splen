@@ -8,7 +8,7 @@
  * Knobs reproduce the real failure modes: Down doing nothing, UI Automation or
  * OCR being unavailable, another window stealing focus, Enter not sending.
  */
-import type { WaKey, WhatsAppDriver, WhatsAppUiProbe } from './whatsappAutomation'
+import { pickSearchResult, type WaKey, type WhatsAppDriver, type WhatsAppUiProbe } from './whatsappAutomation'
 
 type Focus = 'none' | 'search' | 'list' | 'composer'
 
@@ -27,6 +27,23 @@ export class SimulatedWhatsApp implements WhatsAppDriver {
   focusStolen = false
   /** Forced top search result (e.g. a message-text or phone-number hit for another chat). */
   pinnedTop: string | null = null
+  /**
+   * UI Automation can read the result rows and activate one directly
+   * (openSearchResult). Off by default, so the older tests keep exercising the
+   * keyboard path exactly as before.
+   */
+  uiaRows = false
+  /** Activating a row through UI Automation works (Invoke or click). */
+  rowInvokeWorks = true
+  /**
+   * WhatsApp 2.2646 as measured: a chat opened directly from a search row
+   * leaves keyboard focus on a pane, not the message box, so typing goes nowhere.
+   */
+  openLeavesFocusOnPane = false
+  /** UI Automation can focus the message box (focusComposer). Off = unavailable. */
+  uiaFocus = false
+  /** Focusing the message box through UI Automation works. */
+  composerFocusWorks = true
 
   focus: Focus = 'none'
   query = ''
@@ -136,6 +153,26 @@ export class SimulatedWhatsApp implements WhatsAppDriver {
     this.log.push('ocrHeader')
     if (!this.ocr) return null
     return this.openChat ? [this.openChat, 'online'] : []
+  }
+
+  async openSearchResult(names: readonly string[]): Promise<'opened' | 'no_match' | null> {
+    this.log.push('openSearchResult')
+    if (!this.uiaRows || this.focusStolen) return null
+    const rows = ['Chats', ...this.results()]
+    const idx = pickSearchResult(rows, names)
+    if (idx < 0) return rows.length > 1 ? 'no_match' : null
+    if (!this.rowInvokeWorks) return null
+    this.open(rows[idx])
+    if (this.openLeavesFocusOnPane) this.focus = 'none'
+    return 'opened'
+  }
+
+  async focusComposer(): Promise<boolean | null> {
+    this.log.push('focusComposer')
+    if (!this.uiaFocus) return null
+    if (this.focusStolen || !this.openChat || !this.composerFocusWorks) return false
+    this.focus = 'composer'
+    return true
   }
 
   async ocrSearchResults(): Promise<string[] | null> {

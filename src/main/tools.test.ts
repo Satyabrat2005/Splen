@@ -54,7 +54,10 @@ import {
   setWhatsAppDriverForTests,
   setNativeInputLoaderForTests,
   parseWhatsAppUiProbe,
-  WA_UIA_PROBE_SCRIPT_FOR_TESTS
+  parseWaFocusResult,
+  WA_UIA_PROBE_SCRIPT_FOR_TESTS,
+  parseWaRowsResult,
+  WA_UIA_ROWS_SCRIPT_FOR_TESTS
 } from './tools'
 import { SimulatedWhatsApp } from './whatsappSim.testutil'
 import { execFileSync } from 'node:child_process'
@@ -683,6 +686,49 @@ describe('parseWhatsAppUiProbe + the UI Automation probe script', () => {
         '$e=$null; $t=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:OPENUI_PS_SRC,[ref]$t,[ref]$e); $e.Count'
       ],
       { env: { ...process.env, OPENUI_PS_SRC: WA_UIA_PROBE_SCRIPT_FOR_TESTS }, encoding: 'utf8' }
+    )
+    expect(out.trim()).toBe('0')
+  })
+})
+
+describe('parseWaRowsResult + the UI Automation rows script', () => {
+  it('parses each status, including a one-row list collapsed to a scalar', () => {
+    expect(parseWaRowsResult(JSON.stringify({ status: 'listed', rows: ['Chats', 'Mom'] }))).toEqual({
+      status: 'listed',
+      rows: ['Chats', 'Mom']
+    })
+    expect(parseWaRowsResult(JSON.stringify({ status: 'listed', rows: 'Mom' }))).toEqual({ status: 'listed', rows: ['Mom'] })
+    expect(parseWaRowsResult(JSON.stringify({ status: 'invoked', rows: [] }))).toEqual({ status: 'invoked' })
+    expect(parseWaRowsResult(JSON.stringify({ status: 'needs_click', x: 120, y: 340 }))).toEqual({
+      status: 'needs_click',
+      x: 120,
+      y: 340
+    })
+    expect(parseWaRowsResult(JSON.stringify({ status: 'changed' }))).toEqual({ status: 'changed' })
+    expect(parseWaRowsResult(JSON.stringify({ status: 'no_window', rows: [] }))).toEqual({ status: 'no_window' })
+    // UIA3 helper: it clicks the row itself, or refuses when WhatsApp is covered.
+    expect(parseWaRowsResult(JSON.stringify({ status: 'clicked' }))).toEqual({ status: 'clicked' })
+    expect(parseWaRowsResult(JSON.stringify({ status: 'covered' }))).toEqual({ status: 'covered' })
+  })
+
+  it('rejects malformed output instead of guessing', () => {
+    expect(parseWaRowsResult('not json')).toBeNull()
+    expect(parseWaRowsResult('[]')).toBeNull()
+    expect(parseWaRowsResult(JSON.stringify({ status: 'needs_click', x: 'a', y: 1 }))).toBeNull()
+    expect(parseWaRowsResult(JSON.stringify({ status: 'weird' }))).toBeNull()
+  })
+
+  // PARSE-ONLY syntax check on Windows: never executed, nothing on the desktop is read.
+  it.skipIf(!IS_WIN)('the rows script parses as valid PowerShell (not executed)', () => {
+    const out = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '$e=$null; $t=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:OPENUI_PS_SRC,[ref]$t,[ref]$e); $e.Count'
+      ],
+      { env: { ...process.env, OPENUI_PS_SRC: WA_UIA_ROWS_SCRIPT_FOR_TESTS }, encoding: 'utf8' }
     )
     expect(out.trim()).toBe('0')
   })
@@ -1472,3 +1518,16 @@ describe('formatEmailCandidates', () => {
     expect(formatEmailCandidates([c])).not.toMatch(/could not be opened/)
   })
 })
+
+describe('parseWaFocusResult', () => {
+  it('maps the helper statuses to focused / not focused / unknown', () => {
+    expect(parseWaFocusResult(JSON.stringify({ status: 'focused' }))).toBe(true)
+    expect(parseWaFocusResult(JSON.stringify({ status: 'not_focused' }))).toBe(false)
+    expect(parseWaFocusResult(JSON.stringify({ status: 'no_composer' }))).toBe(false)
+    expect(parseWaFocusResult(JSON.stringify({ status: 'covered' }))).toBe(false)
+    expect(parseWaFocusResult(JSON.stringify({ status: 'no_window', windowFound: false }))).toBeNull()
+    expect(parseWaFocusResult('not json')).toBeNull()
+    expect(parseWaFocusResult('[]')).toBeNull()
+  })
+})
+

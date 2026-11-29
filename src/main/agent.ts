@@ -3230,7 +3230,17 @@ export function registerAgentIPC(win: BrowserWindow): void {
       emit(win, 'openui:chat:error', 'Message is too long.')
       return
     }
-    await handleChat(win, message, coerceTier(tier))
+    // Every outcome must reach the renderer, or its task card stays "in
+    // progress" forever and New chat / Send stay disabled. A refusal returns
+    // false (the renderer closes only its own card); a crash inside this turn
+    // is reported as this turn's error.
+    try {
+      return await handleChat(win, message, coerceTier(tier))
+    } catch (err) {
+      console.error('[chat] turn failed:', err)
+      emit(win, 'openui:chat:error', 'Something went wrong while answering. Please try again.')
+      return true
+    }
   })
   ipcMain.on('openui:clear-history', () => clearHistory())
 

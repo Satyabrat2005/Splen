@@ -10,6 +10,7 @@ import {
   contactSearchVariants,
   headerIdentity,
   openWhatsAppChat,
+  pickSearchResult,
   sendWhatsAppMessage,
   type WhatsAppUiProbe
 } from './whatsappAutomation'
@@ -172,3 +173,129 @@ describe('pure helpers', () => {
     expect(composerStillHolds(null, 'hi mom')).toBe(false)
   })
 })
+
+// ── Opening the exact row (UI Automation), not Down/Enter ──────────────────────
+// Owner report on WhatsApp Desktop 2.2646 (the WebView2 build): "it types the
+// name but doesn't open the chat". In that build neither Down nor Enter from the
+// search box reliably opens the top chat (filter chips sit under the search box,
+// message hits can rank first). The fix opens the row that names the chat.
+
+describe('pickSearchResult', () => {
+  it('picks the exact chat over a longer name that starts the same', () => {
+    expect(pickSearchResult(['Chats', 'Ravi Office', 'Ravi'], ['Ravi'])).toBe(2)
+  })
+
+  it('accepts a row that starts with the name and carries time / last message', () => {
+    expect(pickSearchResult(['Chats', 'Mom 10:32 AM running late'], ['Mom'])).toBe(1)
+  })
+
+  it('prefers the chat (listed first) over a message hit that also starts with the name', () => {
+    const rows = ['Chats', 'Ashu Kumar 9:01 AM ok', 'Messages', 'Ashu Kumar: see you at 5']
+    expect(pickSearchResult(rows, ['Ashu Kumar'])).toBe(1)
+  })
+
+  it('matches every word in any order near the start ("kumar ashu")', () => {
+    expect(pickSearchResult(['Chats', 'Ashu Kumar yesterday'], ['kumar ashu'])).toBe(1)
+  })
+
+  it('never picks section titles or filter chips', () => {
+    expect(pickSearchResult(['All', 'Unread', 'Favourites', 'Groups', 'Chats'], ['Groups'])).toBe(-1)
+  })
+
+  it('returns -1 when no row names the chat', () => {
+    expect(pickSearchResult(['Chats', 'Ravi', 'Mom'], ['Priya'])).toBe(-1)
+    expect(pickSearchResult([], ['Mom'])).toBe(-1)
+  })
+})
+
+describe('openWhatsAppChat — open the exact row', () => {
+  it('opens the chat when neither Down nor Enter work (the reported bug)', async () => {
+    const wa = new SimulatedWhatsApp(CHATS)
+    wa.downWorks = false
+    wa.enterOpensTopFromSearch = false
+    wa.uiaRows = true
+    const r = await sendWhatsAppMessage(wa, 'Mom', 'running late', T)
+    expect(r).toMatchObject({ status: 'sent', confirmed: true })
+    expect(wa.sent).toEqual([{ to: 'Mom', text: 'running late' }])
+    expect(wa.log).not.toContain('press:Down')
+  })
+
+  it('without the row step, the same WhatsApp never opens the chat (proves the test reproduces the bug)', async () => {
+    const wa = new SimulatedWhatsApp(CHATS)
+    wa.downWorks = false
+    wa.enterOpensTopFromSearch = false
+    const r = await sendWhatsAppMessage(wa, 'Mom', 'running late', T)
+    expect(r.status).toBe('not_opened')
+    expect(wa.sent).toEqual([])
+  })
+
+  it('opens the right chat when another chat ranks first in the results', async () => {
+    const wa = new SimulatedWhatsApp(CHATS)
+    wa.pinnedTop = 'Ravi Office'
+    wa.uiaRows = true
+    const r = await openWhatsAppChat(wa, 'Ravi', T)
+    expect(r).toMatchObject({ status: 'opened', confidence: 'confirmed' })
+    expect(wa.openChat).toBe('Ravi')
+  })
+
+  it('falls back to the keyboard when no row names the chat', async () => {
+    const wa = new SimulatedWhatsApp(['Family Group', 'Mom'])
+    wa.uiaRows = true
+    // The row reads "Family Group"; the user said "fam" — no row scores, Down/Enter still opens the top hit.
+    const r = await openWhatsAppChat(wa, 'fam', T)
+    expect(wa.log).toContain('press:Down')
+    expect(r.status).toBe('opened')
+  })
+
+  it('falls back to the keyboard when activating the row fails', async () => {
+    const wa = new SimulatedWhatsApp(CHATS)
+    wa.uiaRows = true
+    wa.rowInvokeWorks = false
+    const r = await openWhatsAppChat(wa, 'Mom', T)
+    expect(wa.log).toContain('press:Down')
+    expect(r).toMatchObject({ status: 'opened', confidence: 'confirmed' })
+  })
+})
+
+describe('sendWhatsAppMessage — focus the message box before typing (WhatsApp 2.2646)', () => {
+  function wa2646(): SimulatedWhatsApp {
+    const wa = new SimulatedWhatsApp(CHATS)
+    wa.downWorks = false
+    wa.enterOpensTopFromSearch = false
+    wa.uiaRows = true
+    wa.openLeavesFocusOnPane = true
+    return wa
+  }
+
+  it('sends once the message box is focused explicitly', async () => {
+    const wa = wa2646()
+    wa.uiaFocus = true
+    const r = await sendWhatsAppMessage(wa, 'Mom', 'running late', T)
+    expect(r).toMatchObject({ status: 'sent', confirmed: true })
+    expect(wa.sent).toEqual([{ to: 'Mom', text: 'running late' }])
+    // Focus is set before the first keystroke of the message.
+    expect(wa.log.indexOf('focusComposer')).toBeLessThan(wa.log.indexOf('type:running late'))
+  })
+
+  it('without the focus step the text goes nowhere: Enter is not pressed and "sent" is never claimed', async () => {
+    // Before this fix the flow pressed Enter on the pane and returned
+    // { status: 'sent', confirmed: false } with nothing sent.
+    const wa = wa2646()
+    const r = await sendWhatsAppMessage(wa, 'Mom', 'running late', T)
+    expect(wa.sent).toEqual([])
+    expect(r).toMatchObject({ status: 'not_sent' })
+    expect(wa.log.filter((l) => l === 'press:Enter')).toEqual([])
+  })
+
+  it('types and sends nothing when the message box cannot be focused', async () => {
+    const wa = wa2646()
+    wa.uiaFocus = true
+    wa.composerFocusWorks = false
+    const r = await sendWhatsAppMessage(wa, 'Mom', 'running late', T)
+    expect(r).toMatchObject({ status: 'not_sent' })
+    expect(wa.sent).toEqual([])
+    expect(wa.log).not.toContain('type:running late')
+    expect(wa.log.filter((l) => l === 'press:Enter')).toEqual([])
+  })
+})
+

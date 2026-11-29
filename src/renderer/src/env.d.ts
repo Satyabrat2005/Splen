@@ -469,7 +469,8 @@ export interface OpenUIApi {
   mcpConnect: (config: McpConnectConfig) => Promise<McpConnectResult>
 
   // Chat
-  chat: (message: string, tier: Tier) => Promise<void>
+  /** Resolves false when main refused the turn (another one is running). */
+  chat: (message: string, tier: Tier) => Promise<boolean | void>
   clearHistory: () => void
   /** Rate the last assistant response: 5 = 👍, 1 = 👎. */
   rateLast: (rating: 1 | 5) => Promise<boolean>

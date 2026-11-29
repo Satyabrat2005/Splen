@@ -120,10 +120,12 @@ import {
   openWhatsAppChat as openWhatsAppChatVerified,
   sendWhatsAppMessage as sendWhatsAppMessageVerified,
   resolveWhatsAppContact as resolveWhatsAppContactVerified,
+  pickSearchResult,
   type WaKey,
   type WhatsAppDriver,
   type WhatsAppUiProbe
 } from './whatsappAutomation'
+import { WA_UIA3_SCRIPT, uia3Env } from './whatsappUia3'
 
 // execFile (no shell) is used so arguments are passed as an argv array —
 // there is no shell to interpret quotes, pipes, $(...) or `;`.
@@ -1591,11 +1593,243 @@ export function parseWhatsAppUiProbe(stdout: string): WhatsAppUiProbe | null {
   }
 }
 
-/** UI Automation snapshot of WhatsApp; null off Windows or on any failure. */
+/**
+ * UI Automation snapshot of WhatsApp; null off Windows or on any failure.
+ *
+ * UI Automation 3 first: WhatsApp 2.24+ (WinUI 3 + WebView2) is invisible to the
+ * managed API the original probe used (measured: 8 elements vs 16,865 — see
+ * whatsappUia3.ts). The managed probe stays as the fallback for older builds or
+ * a machine where compiling the UIA3 helper fails.
+ */
 async function probeWhatsAppUi(): Promise<WhatsAppUiProbe | null> {
   if (!IS_WIN || underUnitTest()) return null
   try {
+    const p = parseWhatsAppUiProbe(await runPowerShellScript(WA_UIA3_SCRIPT, uia3Env('probe')))
+    if (p && p.windowFound) return p
+  } catch {
+    /* fall through to the managed probe */
+  }
+  try {
     return parseWhatsAppUiProbe(await runPowerShellScript(WA_UIA_PROBE_SCRIPT))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * UI Automation over WhatsApp's left pane (chat list / search results), in two
+ * modes chosen by OPENUI_WA_MODE:
+ *
+ *   list — return the names of the rows, top to bottom (nothing is touched).
+ *   act  — re-read the same rows, check row OPENUI_WA_INDEX still has the name
+ *          OPENUI_WA_EXPECT (the list can change between the two calls), and
+ *          activate it with InvokePattern. When the row offers no Invoke, return
+ *          its centre so the caller can click it.
+ *
+ * Which row to open is decided in TypeScript (whatsappAutomation.pickSearchResult)
+ * so the choice is unit-tested; this script only lists and acts.
+ *
+ * The process is made DPI-aware first, so BoundingRectangle is in physical
+ * pixels — the same space nut-js clicks in from the (per-monitor DPI-aware)
+ * Electron main process. Without it a 125%/150% laptop display would get a
+ * scaled, wrong click point.
+ *
+ * Left pane: rows whose box starts left of 45% of the window width and below the
+ * title/search strip, so the open chat on the right is never matched.
+ */
+const WA_UIA_ROWS_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+  Add-Type -Namespace OpenUiWa -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
+  [void][OpenUiWa.Dpi]::SetProcessDPIAware()
+} catch { }
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$AE = [System.Windows.Automation.AutomationElement]
+$TS = [System.Windows.Automation.TreeScope]
+$CT = [System.Windows.Automation.ControlType]
+$out = [ordered]@{ status = 'no_window'; rows = @() }
+$wa = $null
+foreach ($w in $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
+  $n = [string]$w.Current.Name
+  if ($n -match '^(\\(\\d+\\)\\s*)?WhatsApp(\\s+Beta)?$') { $wa = $w; break }
+}
+if ($wa -ne $null) {
+  $r = $wa.Current.BoundingRectangle
+  $maxX = $r.Left + $r.Width * 0.45
+  $minY = $r.Top + [Math]::Min(140, $r.Height * 0.12)
+  $conds = [System.Windows.Automation.Condition[]]@(
+    [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, $CT::ListItem),
+    [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, $CT::DataItem),
+    [System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty, $CT::TreeItem)
+  )
+  $or = [System.Windows.Automation.OrCondition]::new($conds)
+  $rows = New-Object System.Collections.Generic.List[object]
+  foreach ($e in $wa.FindAll($TS::Descendants, $or)) {
+    $b = $e.Current.BoundingRectangle
+    if ($b.IsEmpty -or $b.Width -le 0 -or $b.Height -le 0) { continue }
+    if ($b.Left -gt $maxX -or $b.Top -lt $minY) { continue }
+    $nm = ([string]$e.Current.Name).Trim()
+    if ($nm.Length -lt 1) { continue }
+    $rows.Add([pscustomobject]@{ el = $e; name = $nm; x = [int]($b.Left + $b.Width / 2); y = [int]($b.Top + $b.Height / 2) })
+    if ($rows.Count -ge 40) { break }
+  }
+  if ($env:OPENUI_WA_MODE -eq 'act') {
+    $i = -1
+    [void][int]::TryParse([string]$env:OPENUI_WA_INDEX, [ref]$i)
+    if ($i -lt 0 -or $i -ge $rows.Count -or $rows[$i].name -ne [string]$env:OPENUI_WA_EXPECT) {
+      $out.status = 'changed'
+    } else {
+      $done = $false
+      try { $rows[$i].el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); $done = $true } catch { $done = $false }
+      if ($done) { $out.status = 'invoked' } else { $out.status = 'needs_click'; $out.x = $rows[$i].x; $out.y = $rows[$i].y }
+    }
+  } else {
+    $out.status = 'listed'
+    $out.rows = @($rows | ForEach-Object { $_.name })
+  }
+}
+$out | ConvertTo-Json -Compress -Depth 4
+`.trim()
+
+/** Exported for a parse-only syntax check in tests (never executed there). */
+export const WA_UIA_ROWS_SCRIPT_FOR_TESTS = WA_UIA_ROWS_SCRIPT
+
+/** What the rows script reported. Exported for unit testing. */
+export type WaRowsResult =
+  | { status: 'listed'; rows: string[] }
+  | { status: 'invoked' }
+  /** UIA3 helper clicked the row itself (WhatsApp in front and under the point). */
+  | { status: 'clicked' }
+  | { status: 'needs_click'; x: number; y: number }
+  /** UIA3 helper refused to click: WhatsApp not in front, or covered at the row. */
+  | { status: 'changed' | 'no_window' | 'covered' }
+
+/**
+ * Parse the rows script's JSON, or null on anything malformed. PowerShell 5.1
+ * can collapse a one-element array to a scalar, so a lone row string is
+ * accepted too. Exported for unit testing.
+ */
+export function parseWaRowsResult(stdout: string): WaRowsResult | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout.trim())
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  switch (o.status) {
+    case 'listed': {
+      const rows = Array.isArray(o.rows)
+        ? o.rows.filter((r): r is string => typeof r === 'string')
+        : typeof o.rows === 'string'
+          ? [o.rows]
+          : []
+      return { status: 'listed', rows }
+    }
+    case 'invoked':
+      return { status: 'invoked' }
+    case 'clicked':
+      return { status: 'clicked' }
+    case 'needs_click': {
+      const x = Number(o.x)
+      const y = Number(o.y)
+      return Number.isFinite(x) && Number.isFinite(y) ? { status: 'needs_click', x, y } : null
+    }
+    case 'changed':
+    case 'no_window':
+    case 'covered':
+      return { status: o.status }
+    default:
+      return null
+  }
+}
+
+/**
+ * Open the search result naming one of `names`, directly (see
+ * WhatsAppDriver.openSearchResult). Windows only; null elsewhere or on failure,
+ * which sends openWhatsAppChat down the keyboard path.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function openWhatsAppSearchResult(nut: any, names: readonly string[]): Promise<'opened' | 'no_match' | null> {
+  if (!IS_WIN || underUnitTest()) return null
+  // UIA3 first (sees WhatsApp 2.24+), then the managed script (older builds).
+  // List and act must use the SAME backend: row indices differ between them.
+  const backends: Array<{ script: string; env: (mode: 'list' | 'act', extra?: Record<string, string>) => Record<string, string> }> = [
+    { script: WA_UIA3_SCRIPT, env: (mode, extra = {}) => uia3Env(mode, extra) },
+    { script: WA_UIA_ROWS_SCRIPT, env: (mode, extra = {}) => ({ OPENUI_WA_MODE: mode, ...extra }) }
+  ]
+  try {
+    let backend: (typeof backends)[number] | null = null
+    let listed: Extract<WaRowsResult, { status: 'listed' }> | null = null
+    for (const b of backends) {
+      let r: WaRowsResult | null = null
+      try {
+        r = parseWaRowsResult(await runPowerShellScript(b.script, b.env('list')))
+      } catch {
+        r = null
+      }
+      if (r && r.status === 'listed' && r.rows.length > 0) {
+        backend = b
+        listed = r
+        break
+      }
+    }
+    if (!backend || !listed) return null
+    const idx = pickSearchResult(listed.rows, names)
+    if (idx < 0) return 'no_match'
+    const acted = parseWaRowsResult(
+      await runPowerShellScript(
+        backend.script,
+        backend.env('act', { OPENUI_WA_INDEX: String(idx), OPENUI_WA_EXPECT: listed.rows[idx] })
+      )
+    )
+    if (!acted) return null
+    // 'clicked' / 'invoked' mean "activated", not "verified": openWhatsAppChat
+    // reads the header and focus next and falls back to the keyboard if needed.
+    if (acted.status === 'clicked' || acted.status === 'invoked') return 'opened'
+    if (acted.status === 'needs_click') {
+      await nut.mouse.setPosition(new nut.Point(acted.x, acted.y))
+      await nut.mouse.leftClick()
+      return 'opened'
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Put keyboard focus in the open chat's message box (UIA3 'focus' mode) and
+ * report whether it took. Exported for unit testing of the parse.
+ */
+export function parseWaFocusResult(stdout: string): boolean | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout.trim())
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  switch ((raw as Record<string, unknown>).status) {
+    case 'focused':
+      return true
+    case 'not_focused':
+    case 'no_composer':
+    case 'covered':
+      return false
+    default:
+      return null // no_window or anything unexpected: no evidence either way
+  }
+}
+
+/** Windows only; null elsewhere or when the helper cannot run. */
+async function focusWhatsAppComposer(): Promise<boolean | null> {
+  if (!IS_WIN || underUnitTest()) return null
+  try {
+    return parseWaFocusResult(await runPowerShellScript(WA_UIA3_SCRIPT, uia3Env('focus')))
   } catch {
     return null
   }
@@ -1639,7 +1873,9 @@ function realWhatsAppDriver(nut: any): WhatsAppDriver {
       } catch {
         return null
       }
-    }
+    },
+    openSearchResult: (names) => openWhatsAppSearchResult(nut, names),
+    focusComposer: () => focusWhatsAppComposer()
   }
 }
 

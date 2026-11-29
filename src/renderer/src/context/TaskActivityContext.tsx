@@ -41,6 +41,11 @@ interface TaskActivityValue {
   beginTask: (title: string, kind: 'chat' | 'assigned') => string
   /** Focus a card's timeline (left-rail click). */
   focusTask: (id: string | null) => void
+  /**
+   * Close a card that main will never report on (the turn was refused or the
+   * request failed before it started). No-op unless the card is still running.
+   */
+  settleTask: (id: string, answer: string) => void
 }
 
 const TaskActivityContext = createContext<TaskActivityValue | null>(null)
@@ -94,6 +99,17 @@ export function TaskActivityProvider({ children }: { children: ReactNode }): JSX
     setActiveApp(null)
     setActiveTool(null)
     return id
+  }, [])
+
+  const settleTask = useCallback((id: string, answer: string): void => {
+    setTasks((prev) =>
+      prev.map((c) =>
+        c.id === id && c.status === 'in_progress'
+          ? { ...c, status: 'failed', queue: 'done', answer: c.answer || answer, endedAt: Date.now() }
+          : c
+      )
+    )
+    if (currentIdRef.current === id) currentIdRef.current = null
   }, [])
 
   /** Ensure there's a current card (lazily create one for external turns). */
@@ -322,7 +338,8 @@ export function TaskActivityProvider({ children }: { children: ReactNode }): JSX
         waitingCount,
         focusedId,
         beginTask,
-        focusTask: setFocusedId
+        focusTask: setFocusedId,
+        settleTask
       }}
     >
       {children}

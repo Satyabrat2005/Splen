@@ -237,7 +237,8 @@ const api = {
     return (): void => { ipcRenderer.removeListener('openui:window:maximized', fn) }
   },
 
-  chat: (message: string, tier: Tier): Promise<void> =>
+  /** false = refused (another turn is running); nothing was started. */
+  chat: (message: string, tier: Tier): Promise<boolean | void> =>
     ipcRenderer.invoke('openui:chat', { message, tier }),
 
   // ── MCP connectors ──────────────────────────────────────────────────────────
