@@ -1869,6 +1869,9 @@ function realWhatsAppDriver(nut: any): WhatsAppDriver {
       }
     },
     ocrSearchResults: async () => {
+      // Exact result names first (UI Automation 3); OCR only as a fallback.
+      const rows = await readWhatsAppChatRows()
+      if (rows) return rows.map((r) => r.name)
       try {
         return await ocrWhatsAppCandidates()
       } catch {
@@ -2066,7 +2069,9 @@ async function resolveWhatsAppContact(
   await launchAndFocusWhatsApp()
   await searchWhatsAppFor(contact, nut)
   try {
-    const lines = await ocrWhatsAppCandidates()
+    // Exact result names first (UI Automation 3); OCR only as a fallback.
+    const rows = await readWhatsAppChatRows()
+    const lines = rows ? rows.map((r) => r.name) : await ocrWhatsAppCandidates()
     return scoreContactCandidates(contact, lines)
   } catch (err) {
     if (opts.propagateReadErrors) throw asWhatsAppReadError(err, 'ocr_failed', 'Could not read WhatsApp search results')
@@ -2678,10 +2683,63 @@ export function isWhatsAppChrome(line: string): boolean {
  * throws — returns [] if WhatsApp isn't focusable, accessibility is missing, or
  * OCR fails — so a background poll can never crash on a bad frame.
  */
+/** One chat-list row as the UIA3 'chats' mode reports it. */
+export interface WaChatRow {
+  name: string
+  unread: number
+  preview: string
+}
+
+/** Parse the UIA3 'chats' output, or null when unreadable. Exported for unit testing. */
+export function parseWaChatsResult(stdout: string): WaChatRow[] | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout.trim())
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  if (o.status !== 'chats') return null
+  const list = Array.isArray(o.chats) ? o.chats : o.chats && typeof o.chats === 'object' ? [o.chats] : []
+  const rows: WaChatRow[] = []
+  for (const c of list) {
+    if (!c || typeof c !== 'object') continue
+    const r = c as Record<string, unknown>
+    const name = typeof r.name === 'string' ? r.name.trim() : ''
+    if (!name) continue
+    rows.push({
+      name,
+      unread: typeof r.unread === 'number' && r.unread > 0 ? Math.floor(r.unread) : 0,
+      preview: typeof r.preview === 'string' ? r.preview : ''
+    })
+  }
+  return rows
+}
+
+/**
+ * WhatsApp's chat list (or filtered search results) as structured rows through
+ * UI Automation 3: exact names, WhatsApp's own unread counts, previews.
+ * Verified on the owner's 2.2646. Windows only; null when unavailable, which
+ * sends the caller to the screenshot + OCR path.
+ */
+async function readWhatsAppChatRows(): Promise<WaChatRow[] | null> {
+  if (!IS_WIN || underUnitTest()) return null
+  try {
+    const rows = parseWaChatsResult(await runPowerShellScript(WA_UIA3_SCRIPT, uia3Env('chats')))
+    return rows && rows.length > 0 ? rows : null
+  } catch {
+    return null
+  }
+}
+
 export async function readWhatsAppUnreadSenders(): Promise<string[]> {
   if (!checkAccessibility()) return []
   try {
     await launchAndFocusWhatsApp()
+    // Exact rows first: WhatsApp's own "N unread messages" label, no OCR.
+    const rows = await readWhatsAppChatRows()
+    if (rows) return rows.filter((r) => r.unread > 0).map((r) => defangIncoming(r.name))
     // Scoped to the chat-LIST column, not the whole window. The open
     // conversation to the right re-renders between polls, and every line it
     // draws would otherwise ENTER the candidate set and read as a new sender.
@@ -2957,6 +3015,11 @@ export async function readWhatsAppChatList(): Promise<ListedChat[]> {
   if (!checkAccessibility()) throw whatsAppPermissionError()
   await focusWhatsAppForRead()
   await delay(400)
+  // Exact rows first (UI Automation 3); screenshot + OCR only as a fallback.
+  const rows = await readWhatsAppChatRows()
+  if (rows) {
+    return rows.map((r) => ({ name: defangIncoming(r.name), preview: defangIncoming(r.preview), unread: r.unread > 0 }))
+  }
   const panes = await captureWhatsAppPanesForRead()
   const lines = await ocrWhatsAppPane(panes.list)
   // Everything down to the filter chips ("All", "Unread 183") is header; the

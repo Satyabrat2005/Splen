@@ -30,6 +30,7 @@
  *           on a row but opens nothing, while the click opens the chat.
  *   focus — put keyboard focus in the open chat's message box and check it.
  *   read  — the open chat's visible messages as text (raw view), oldest first.
+ *   chats — the chat list as rows: name, unread count (WhatsApp's own label), preview.
  *   diag  — reader timings and counts for the smoke test (no names).
  *
  * SPEED. Rows are read inside the chat list only: FindFirst stops at the first
@@ -595,6 +596,67 @@ namespace OpenUiWa3 {
       return sb.ToString();
     }
 
+    /** "215 unread messages" anywhere in a row's name: the count, else 0. */
+    static int UnreadCount(string rowName) {
+      int at = rowName.IndexOf(" unread message", StringComparison.OrdinalIgnoreCase);
+      if (at <= 0) return 0;
+      int end = at, start = at;
+      while (start > 0 && rowName[start - 1] >= '0' && rowName[start - 1] <= '9') start--;
+      int n;
+      return start < end && int.TryParse(rowName.Substring(start, end - start), out n) ? n : 0;
+    }
+
+    /**
+     * The chat list as structured rows: name, unread count, last-message
+     * preview. Measured on 2.2646: each row's name includes WhatsApp's own
+     * "N unread messages" label, so unread comes from WhatsApp, not from badge
+     * colour or OCR'd digits; the row's texts (raw view) are name first, then
+     * time, then the preview.
+     */
+    public static string Chats(IntPtr hwnd) {
+      Dpi();
+      IUia uia = NewUia();
+      IEl win = uia.ElementFromHandle(hwnd);
+      double[] w = RectOf(win.GetCurrentPropertyValue(RECT));
+      if (w == null) return "{" + Q("status") + ":" + Q("no_window") + "}";
+      IntPtr rp = uia.get_RawViewWalker();
+      IWalk raw = (IWalk)Marshal.GetObjectForIUnknown(rp);
+      Marshal.Release(rp);
+      var sb = new StringBuilder("{" + Q("status") + ":" + Q("chats") + "," + Q("chats") + ":[");
+      int k = 0;
+      foreach (var r in RowsAny(uia, win, w)) {
+        var texts = new List<string>();
+        var stack = new Stack<IEl>();
+        stack.Push(r.El);
+        int seen = 0;
+        while (stack.Count > 0 && seen < 200) {
+          IEl el = stack.Pop();
+          seen++;
+          object t = null;
+          try { t = el.GetCurrentPropertyValue(TYPE); } catch { }
+          if (t is int && (int)t == TEXT) { string nm = NameOf(el); if (nm.Length > 0) texts.Add(nm); }
+          var kids = new List<IEl>();
+          for (IEl c = raw.GetFirstChildElement(el); c != null; c = raw.GetNextSiblingElement(c)) kids.Add(c);
+          for (int i = kids.Count - 1; i >= 0; i--) stack.Push(kids[i]);
+        }
+        int unread = UnreadCount(r.Name);
+        string name = texts.Count > 0 ? texts[0] : r.Name;
+        var preview = new StringBuilder();
+        for (int i = 1; i < texts.Count; i++) {
+          string x = texts[i];
+          if (IsClock(x) || x.IndexOf("unread message", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+          if (unread > 0 && x == unread.ToString()) continue;
+          if (preview.Length > 0) preview.Append(" ");
+          preview.Append(x);
+        }
+        if (k > 0) sb.Append(",");
+        sb.Append("{" + Q("name") + ":" + Q(name) + "," + Q("unread") + ":" + unread + "," + Q("preview") + ":" + Q(preview.Length > 300 ? preview.ToString().Substring(0, 300) : preview.ToString()) + "}");
+        if (++k >= 40) break;
+      }
+      sb.Append("]}");
+      return sb.ToString();
+    }
+
     public static string Act(IntPtr hwnd, int index, string expect) {
       Dpi();
       IUia uia = NewUia();
@@ -671,6 +733,7 @@ switch ($env:OPENUI_WA_MODE) {
   'act' { [OpenUiWa3.Wa]::Act($h, [int]$env:OPENUI_WA_INDEX, [string]$env:OPENUI_WA_EXPECT) }
   'focus' { [OpenUiWa3.Wa]::Focus($h) }
   'read' { [OpenUiWa3.Wa]::Read($h) }
+  'chats' { [OpenUiWa3.Wa]::Chats($h) }
   default { [OpenUiWa3.Wa]::List($h) }
 }
 `.trim()
@@ -687,6 +750,6 @@ export function ensureUia3Source(dir: string = tmpdir()): string {
 }
 
 /** Env for one run of WA_UIA3_SCRIPT. */
-export function uia3Env(mode: 'probe' | 'list' | 'act' | 'diag' | 'focus' | 'read', extra: Record<string, string> = {}): Record<string, string> {
+export function uia3Env(mode: 'probe' | 'list' | 'act' | 'diag' | 'focus' | 'read' | 'chats', extra: Record<string, string> = {}): Record<string, string> {
   return { OPENUI_WA_MODE: mode, OPENUI_WA_TAG: WA_UIA3_TAG, OPENUI_WA_CS: ensureUia3Source(), ...extra }
 }

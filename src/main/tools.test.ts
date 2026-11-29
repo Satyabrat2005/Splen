@@ -56,6 +56,7 @@ import {
   parseWhatsAppUiProbe,
   parseWaFocusResult,
   parseWaReadResult,
+  parseWaChatsResult,
   WA_UIA_PROBE_SCRIPT_FOR_TESTS,
   parseWaRowsResult,
   WA_UIA_ROWS_SCRIPT_FOR_TESTS
@@ -1542,6 +1543,31 @@ describe('parseWaReadResult', () => {
     expect(parseWaReadResult(JSON.stringify({ status: 'read', messages: [] }))).toBeNull()
     expect(parseWaReadResult(JSON.stringify({ status: 'no_chat' }))).toBeNull()
     expect(parseWaReadResult('not json')).toBeNull()
+  })
+})
+
+describe('parseWaChatsResult', () => {
+  it('keeps names, WhatsApp unread counts and previews; drops nameless rows', () => {
+    expect(
+      parseWaChatsResult(
+        JSON.stringify({
+          status: 'chats',
+          chats: [
+            { name: 'Mom', unread: 3, preview: 'call me' },
+            { name: '  ', unread: 1, preview: 'x' },
+            { name: 'Office', unread: 0, preview: 'ok' }
+          ]
+        })
+      )
+    ).toEqual([
+      { name: 'Mom', unread: 3, preview: 'call me' },
+      { name: 'Office', unread: 0, preview: 'ok' }
+    ])
+    expect(parseWaChatsResult(JSON.stringify({ status: 'chats', chats: { name: 'Mom', unread: 2, preview: '' } }))).toEqual([
+      { name: 'Mom', unread: 2, preview: '' }
+    ])
+    expect(parseWaChatsResult(JSON.stringify({ status: 'no_window' }))).toBeNull()
+    expect(parseWaChatsResult('nope')).toBeNull()
   })
 })
 
