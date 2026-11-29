@@ -71,7 +71,7 @@ const ENGINES: Array<{
     title: 'Your own API key',
     tag: 'YOUR ACCOUNT',
     tagKind: 'info',
-    desc: 'Point OpenUI at a frontier model you already pay for. Stronger reasoning on long, multi-app tasks.',
+    desc: 'Point Splen at a frontier model you already pay for. Stronger reasoning on long, multi-app tasks.',
     metaA: 'key stored in keychain',
     metaB: 'you pay the provider'
   },
@@ -266,7 +266,7 @@ export default function OnboardingWizard({
         <div className="ou-fr-splash-col">
           <div className="ou-fr-splash-mark" aria-hidden="true" />
           <div className="ou-fr-splash-word">
-            <span className="ou-fr-wordmark">OpenUI</span>
+            <span className="ou-fr-wordmark">Splen</span>
             <span className="ou-fr-tagline">AN AGENT THAT WORKS YOUR APPS</span>
           </div>
           <div className="ou-fr-bar" role="progressbar" aria-label="Starting the local engine">
@@ -331,7 +331,7 @@ export default function OnboardingWizard({
       <div className="ou-fr-main">
         <div className="ou-fr-scroll">
           {wizardStep === 1 && (
-            <WizardHeader kicker="STEP 1 OF 4" title="Choose your engine" body="Where should OpenUI's reasoning run? You can change this any time in Settings.">
+            <WizardHeader kicker="STEP 1 OF 4" title="Choose your engine" body="Where should Splen's reasoning run? You can change this any time in Settings.">
               <div className="ou-fr-cards" role="radiogroup" aria-label="Engine">
                 {ENGINES.map((e) => (
                   <OptionCard
@@ -360,7 +360,7 @@ export default function OnboardingWizard({
           )}
 
           {wizardStep === 2 && (
-            <WizardHeader kicker="STEP 2 OF 4" title="Connect your apps" body="OpenUI works inside the apps you already use. Connect what you like now — you can add or revoke any app later.">
+            <WizardHeader kicker="STEP 2 OF 4" title="Connect your apps" body="Splen works inside the apps you already use. Connect what you like now — you can add or revoke any app later.">
               <div className="ou-fr-appgrid">
                 {conns.map((app) => {
                   const on = app.state === 'connected'
@@ -399,7 +399,7 @@ export default function OnboardingWizard({
           )}
 
           {wizardStep === 3 && (
-            <WizardHeader kicker="STEP 3 OF 4" title="Set the rules" body="How much should OpenUI do on its own before checking with you? Hard limits below always apply, whatever you pick.">
+            <WizardHeader kicker="STEP 3 OF 4" title="Set the rules" body="How much should Splen do on its own before checking with you? Hard limits below always apply, whatever you pick.">
               <div className="ou-fr-cards" role="radiogroup" aria-label="Autonomy">
                 {AUTONOMIES.map((a) => (
                   <OptionCard
@@ -430,7 +430,7 @@ export default function OnboardingWizard({
           )}
 
           {wizardStep === 4 && (
-            <WizardHeader kicker="ALL SET" title="Ready to run" body="Here's how OpenUI is set up. Kick off your first run — or start from one of these.">
+            <WizardHeader kicker="ALL SET" title="Ready to run" body="Here's how Splen is set up. Kick off your first run — or start from one of these.">
               <div className="ou-fr-summary">
                 <div className="ou-fr-summary-head">YOUR SETUP</div>
                 <SummaryRow label="Engine" value={ENGINES.find((e) => e.value === engine)?.title ?? engine} />
@@ -473,7 +473,7 @@ export default function OnboardingWizard({
               </button>
             ) : (
               <button type="button" className="ou-fr-primary" onClick={() => void openConsole()}>
-                Open OpenUI <span className="ou-fr-kbd ou-fr-kbd-on">⏎</span>
+                Open Splen <span className="ou-fr-kbd ou-fr-kbd-on">⏎</span>
               </button>
             )}
           </div>

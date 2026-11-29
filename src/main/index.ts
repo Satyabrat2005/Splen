@@ -1,5 +1,7 @@
 // Must be the first import — see loadEnv.ts for why the ordering matters.
 import './loadEnv'
+// Second: pin the user-data folder before anything opens it (see userDataPath.ts).
+import './userDataPath'
 import { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, session, shell, desktopCapturer, dialog } from 'electron'
 import { join } from 'path'
 import { registerAgentIPC, registerConversationIPC, clearHistory } from './agent'
@@ -318,7 +320,7 @@ function createTray(): void {
   }
 
   tray = new Tray(icon)
-  tray.setToolTip('OpenUI')
+  tray.setToolTip('Splen')
 
   const contextMenu = Menu.buildFromTemplate([
     { label: 'Show / Hide OpenUI', click: () => toggleWindow() },

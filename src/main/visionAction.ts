@@ -114,7 +114,7 @@ function optStr(v: unknown): string | undefined {
  */
 export function buildVisionSystemPrompt(imgW: number, imgH: number): string {
   return [
-    'You are OpenUI operating a computer by looking at a screenshot and issuing ONE action at a time to accomplish the user\'s goal.',
+    'You are Splen operating a computer by looking at a screenshot and issuing ONE action at a time to accomplish the user\'s goal.',
     `The screenshot is ${imgW}x${imgH} pixels, origin (0,0) at the top-left.`,
     'Reply with EXACTLY ONE raw JSON object and NOTHING else — no prose, no explanation outside the JSON, no markdown code fences. It must be one of:',
     `{"action":"click","x":<int 0-${imgW}>,"y":<int 0-${imgH}>,"why":"short reason"}`,

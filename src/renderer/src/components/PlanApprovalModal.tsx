@@ -10,7 +10,7 @@ interface Props {
 /**
  * PlanApprovalModal — shown once, before a task-shaped request runs, under the
  * "approve the plan once" autonomy level. It lists the WHOLE plan up front;
- * approving lets OpenUI carry out every step without further per-tool prompts
+ * approving lets Splen carry out every step without further per-tool prompts
  * (destructive steps still confirm individually). This is the single gate that
  * replaces the old "confirm one action at a time" friction.
  */

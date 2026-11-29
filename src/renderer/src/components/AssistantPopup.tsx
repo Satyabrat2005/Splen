@@ -512,7 +512,7 @@ export default function AssistantPopup({
           onKeyDown={(e) => {
             if (e.key === 'Enter') handleSend(inputText)
           }}
-          placeholder="Ask OpenUI anything…"
+          placeholder="Ask Splen anything…"
           disabled={isBusy || isRecording}
         />
         {inputText.trim() !== '' && !isBusy && !isRecording && (
@@ -603,7 +603,7 @@ export default function AssistantPopup({
             <div className="popup-orb-dot" />
           </div>
           <span style={{ fontSize: 14, fontWeight: 600, color: 'var(--ou-text)', letterSpacing: '-.02em' }}>
-            OpenUI
+            Splen
           </span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -713,7 +713,7 @@ export default function AssistantPopup({
             const showThinking = isStreaming && !display.trim()
             return (
               <div className="ou-msg" key={i}>
-                <span className="ou-msg-role">OpenUI</span>
+                <span className="ou-msg-role">Splen</span>
                 {showThinking && <ThinkingStatus active />}
                 {(display.trim() || !isStreaming) && (
                   <div className={`ou-bubble ai${isStreaming ? ' ou-caret' : ''}`}>{display}</div>
@@ -847,7 +847,7 @@ export default function AssistantPopup({
                 ×
               </button>
             </div>
-            <p className="ou-assign-sub">Describe the job. OpenUI runs it and tracks progress in the task board.</p>
+            <p className="ou-assign-sub">Describe the job. Splen runs it and tracks progress in the task board.</p>
             <textarea
               className="ou-assign-input"
               value={assignText}
@@ -855,7 +855,7 @@ export default function AssistantPopup({
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleAssign()
               }}
-              placeholder="e.g. Open my browser, find the latest OpenUI release, and summarise the changelog."
+              placeholder="e.g. Open my browser, find the latest Splen release, and summarise the changelog."
               rows={4}
               autoFocus
             />
@@ -895,7 +895,7 @@ function FeedbackButtons({
   onRate: (kind: 'up' | 'down') => void
 }): JSX.Element {
   if (given) {
-    return <div className="ou-feedback thanks">Thanks — OpenUI learns from your feedback.</div>
+    return <div className="ou-feedback thanks">Thanks — Splen learns from your feedback.</div>
   }
 
   return (

@@ -49,7 +49,7 @@ interface SourceDef {
   args?: string[]
   url?: string
   /**
-   * Built-in sources need no MCP connection: OpenUI drives the app directly with
+   * Built-in sources need no MCP connection: Splen drives the app directly with
    * its own tools (e.g. WhatsApp via keyboard automation). The row renders as
    * "Ready — built in" with no command to launch, so it can never surface a
    * failed-to-connect error for a bridge that was never meant to run.
@@ -77,7 +77,7 @@ const CATALOG: SourceDef[] = [
     name: 'WhatsApp',
     kind: 'whatsapp',
     blurb:
-      'Built in — no setup needed. OpenUI opens chats and sends messages through WhatsApp Desktop directly, ' +
+      'Built in — no setup needed. Splen opens chats and sends messages through WhatsApp Desktop directly, ' +
       'and always asks before sending. Just make sure WhatsApp Desktop is installed and signed in.',
     transport: 'stdio',
     builtin: true
@@ -302,7 +302,7 @@ export default function ConnectAppsModal({ onClose }: { onClose: () => void }): 
           <div>
             <h3 className="ou-conn-h3">Connect apps</h3>
             <p className="ou-conn-sub">
-              Link OpenUI to your browser and messaging apps over MCP. Connections run for this session.
+              Link Splen to your browser and messaging apps over MCP. Connections run for this session.
             </p>
           </div>
           <button type="button" className="ou-conn-close" aria-label="Close" onClick={onClose}>

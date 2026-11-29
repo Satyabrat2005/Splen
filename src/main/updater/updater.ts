@@ -182,7 +182,7 @@ export async function openReleasesPage(): Promise<void> {
 function showUpdateNotification(version: string): void {
   if (!Notification.isSupported()) return
   const notification = new Notification({
-    title: 'OpenUI Update Available',
+    title: 'Splen Update Available',
     body: `Version ${version} is ready${canAutoUpdate ? ' to download' : ' on GitHub'}.`,
     silent: false
   })

@@ -326,7 +326,7 @@ function AppShell(): JSX.Element {
  * than the sign-in screen so an already-signed-in user never sees a flash of it.
  *
  * Worth being precise about what this is: gating the UI is a UX boundary, not
- * enforcement. It guarantees OpenUI never offers a way to reach a model without
+ * enforcement. It guarantees Splen never offers a way to reach a model without
  * an account; it cannot stop someone who administers their own machine from
  * installing one outside the app.
  */
@@ -356,7 +356,7 @@ function AuthGate(): JSX.Element {
 
 export default function App(): JSX.Element {
   return (
-    <ErrorBoundary label="OpenUI">
+    <ErrorBoundary label="Splen">
       <AuthProvider>
         <AuthGate />
       </AuthProvider>

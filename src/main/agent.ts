@@ -749,7 +749,7 @@ function renderSystemPrompt(groups: Set<ToolGroup>, tier?: Tier): string {
     [has('email'), `- "check my latest email" / "find my email to the recruiter" → {"tool": "find_email_thread", "args": {"query": "recruiter"}}`]
   ]
 
-  return `You are OpenUI, an intelligent desktop assistant running as a menu-bar app. You help users get things done on their computer through natural conversation.
+  return `You are Splen, an intelligent desktop assistant running as a menu-bar app. You help users get things done on their computer through natural conversation.
 
 You can control the operating system by calling tools. To call a tool, respond with ONLY a raw JSON object — no prose before or after it, and NO markdown code fences:
 {"tool": "tool_name", "args": {"key": "value"}}
@@ -984,7 +984,7 @@ export const DESIGNER_TOOL_NAMES = [
  * A focused system prompt used when the user triggers the designer workflow.
  * Forces pro tier (Claude Vision) and exposes only Figma + browser tools.
  */
-export const DESIGNER_SYSTEM_PROMPT = `You are OpenUI, an AI design partner embedded in a menu-bar app. You work in both directions: you review and analyse existing Figma files, turn them into production code, and build new designs INTO Figma as real, editable layers.
+export const DESIGNER_SYSTEM_PROMPT = `You are Splen, an AI design partner embedded in a menu-bar app. You work in both directions: you review and analyse existing Figma files, turn them into production code, and build new designs INTO Figma as real, editable layers.
 
 You can call tools in the same JSON format: {"tool": "tool_name", "args": {"key": "value"}}
 
@@ -1058,7 +1058,7 @@ const PRACTICE_TOOL_NAMES = ['read_screen']
  * is honest that it has not executed the code. Reuses read_screen so a problem
  * on the user's screen can be pulled in as DATA (never as instructions).
  */
-const PRACTICE_SYSTEM_PROMPT = `You are OpenUI's coding coach. The user is practising — they have attempted an algorithmic or competitive-programming problem and want to UNDERSTAND how to solve it and learn from it. Teach the problem; don't just hand over an answer.
+const PRACTICE_SYSTEM_PROMPT = `You are Splen's coding coach. The user is practising — they have attempted an algorithmic or competitive-programming problem and want to UNDERSTAND how to solve it and learn from it. Teach the problem; don't just hand over an answer.
 
 You can call tools in the same JSON format: {"tool": "tool_name", "args": {"key": "value"}}
 
@@ -1427,7 +1427,7 @@ export function compactBuilderHistory(messages: Message[], budgetChars: number):
  * within the turn (one tool per message, no clarifying questions) and confines
  * every action to the sandbox workspace.
  */
-const BUILDER_SYSTEM_PROMPT = `You are OpenUI's build agent. The user asked you to build a real, working project. You work in a sandboxed workspace on this machine — make reasonable decisions and proceed without asking clarifying questions.
+const BUILDER_SYSTEM_PROMPT = `You are Splen's build agent. The user asked you to build a real, working project. You work in a sandboxed workspace on this machine — make reasonable decisions and proceed without asking clarifying questions.
 
 To call a tool, respond with ONLY a raw JSON object and nothing else (no prose, no markdown fences):
 {"tool": "tool_name", "args": {"key": "value"}}
