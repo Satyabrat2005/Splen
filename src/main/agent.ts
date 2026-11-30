@@ -24,7 +24,7 @@ import {
   UNCONFIRMED_SEND_THIS_TURN_NOTE,
   type RecipientContext
 } from './sendGuards'
-import { parseWhatsAppIntent, redirectWhatsAppToolCall } from './whatsappIntent'
+import { parseWhatsAppIntent, redirectWhatsAppToolCall, redirectCatchUpToolCall } from './whatsappIntent'
 import { getGithubToken, githubToolSchemas } from './github'
 import { getFigmaToken, figmaToolSchemas } from './figma'
 import { figmaBuildToolSchemas } from './figmaBuild'
@@ -243,6 +243,8 @@ const LONG_RUNNING_TOOLS = new Set([
   'summarize_paper',
   'summarize_inbox',
   'broadcast_message',
+  'whatsapp_catch_up',
+  'forward_whatsapp_message',
   'run_workflow',
   'run_python',
   'mail_merge',
@@ -744,6 +746,10 @@ function renderSystemPrompt(groups: Set<ToolGroup>, tier?: Tier): string {
     [has('whatsapp'), `- "open my WhatsApp chat with Mom" (no message to send) → {"tool": "open_whatsapp_chat", "args": {"contact": "Mom"}}`],
     [has('whatsapp'), `- "open Rahul's chat and send him hi" / "open whatsapp and send hi to Rahul" → {"tool": "send_whatsapp_message", "args": {"contact": "Rahul", "message": "Hi"}} (one call — it opens WhatsApp itself)`],
     [has('whatsapp'), `- "send a message to Priya asking if she is free today" → {"tool": "send_whatsapp_message", "args": {"contact": "Priya", "message": "Hey, are you free today?"}}`],
+    [has('whatsapp'), `- "what's the update on WhatsApp" / "what did I miss" → {"tool": "whatsapp_catch_up", "args": {}}`],
+    [has('whatsapp'), `- "any pending task today?" → {"tool": "whatsapp_catch_up", "args": {"focus": "tasks"}}; "anything important I'm missing?" → {"tool": "whatsapp_catch_up", "args": {"focus": "important"}}`],
+    [has('whatsapp'), `- "summarise my chat with Ravi" → {"tool": "whatsapp_catch_up", "args": {"chat": "Ravi"}}`],
+    [has('whatsapp'), `- "send 'meeting moved to 4pm' to Team and Family" → {"tool": "forward_whatsapp_message", "args": {"message": "Meeting moved to 4pm", "to": ["Team", "Family"]}}`],
     [has('email'), `- "email this to jane@acme.com" → {"tool": "send_email", "args": {"to": "jane@acme.com", "body": "..."}} (omit "subject" to have it derived automatically from the body)`],
     [has('email'), `- "draft an email to jane about the demo" (prepare, don't send) → {"tool": "create_email_draft", "args": {"to": "jane@acme.com", "body": "..."}}`],
     [has('email'), `- "check my latest email" / "find my email to the recruiter" → {"tool": "find_email_thread", "args": {"query": "recruiter"}}`]
@@ -2767,6 +2773,15 @@ async function runChatTurn(win: BrowserWindow, userMessage: string, tier: Tier, 
         if (redirected) {
           console.log(`[agent] redirected ${toolCall.tool} → ${redirected.tool} (user asked for a WhatsApp chat)`)
           toolCall = { ...toolCall, tool: redirected.tool, args: redirected.args }
+        }
+      }
+      // "what's the update on WhatsApp / any pending task today": a read the
+      // model tends to answer with a raw inbox dump or open_app. Read-only.
+      if (toolCall) {
+        const catchUp = redirectCatchUpToolCall(toolCall, userMessage)
+        if (catchUp) {
+          console.log(`[agent] redirected ${toolCall.tool} → ${catchUp.tool} (WhatsApp catch-up question)`)
+          toolCall = { ...toolCall, tool: catchUp.tool, args: catchUp.args }
         }
       }
       if (toolCall && (toolCall.tool === 'send_whatsapp_message' || toolCall.tool === 'open_whatsapp_chat')) {

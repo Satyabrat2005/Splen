@@ -151,6 +151,8 @@ export const GROUP_TOOLS: Record<ToolGroup, readonly string[]> = {
     // that one" loaded open/send tools only and the model answered from memory
     // (live test, packaged build). Also in `inbox`: groups may share a tool.
     'summarize_inbox',
+    'whatsapp_catch_up',
+    'forward_whatsapp_message',
     'open_whatsapp_chat',
     'send_whatsapp_message',
     'create_whatsapp_group',
@@ -466,6 +468,15 @@ function classifyGroups(text: string): { groups: Set<ToolGroup>; matched: boolea
     matched = true
   }
 
+  // "any pending task today?", "anything important I'm missing?", "what's the
+  // update on WhatsApp?" — the catch-up questions Splen exists for. With no
+  // other channel named they get the WhatsApp catch-up as well as the inbox.
+  if (CATCH_UP_RE.test(normalized) && !OTHER_THAN_WHATSAPP_RE.test(normalized) && availableGroups().includes('whatsapp')) {
+    selected.add('whatsapp')
+    selected.add('inbox')
+    matched = true
+  }
+
   // No trigger fired at all: the classifier has no opinion. In practice this is
   // overwhelmingly a conversational turn — every one of the 27 tool-expecting
   // eval cases is matched by a trigger (see toolGroups.test.ts), while 7 of the 8
@@ -481,6 +492,10 @@ function classifyGroups(text: string): { groups: Set<ToolGroup>; matched: boolea
  * matches, the default-to-WhatsApp rule in selectToolGroups stays out of it.
  * Runs on normalized text, so an email address reads as "email-address".
  */
+const CATCH_UP_RE =
+  /\b(pending|to-?dos?)\b|\btasks?\b[^.?!]{0,30}\b(today|pending|for me|aaj)\b|\b(imp|important|urgent)\b[^.?!]{0,30}\b(messages?|msgs?|chats?|texts?)\b|\bmissing\b|\bwaiting (on|for) (me|my reply)\b|\bwho (is|are) waiting\b|\bupdates?\b[^.?!]{0,20}\bwhats\s?app\b|\bwhats\s?app\b[^.?!]{0,20}\bupdates?\b|\bcatch me up\b|\bwhat did i miss\b/i
+const OTHER_THAN_WHATSAPP_RE = /\btelegram\b|\bslack\b|\be-?mails?\b|\bgmail\b|\bmail\b|(?:^|[\s(])#[a-z]/i
+
 const NAMED_CHANNEL_RE =
   /\bwhats\s?app\b|\bwa\b|\btelegram\b|\bslack\b|(?:^|[\s(])#[a-z]|\be-?mails?\b|\bgmail\b|\bmail\b|email-address|\bsms\b|\bi-?message\b|\binstagram\b|\bdiscord\b|\bsignal\b|\bmessenger\b/i
 

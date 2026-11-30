@@ -210,6 +210,7 @@ export default function SettingsModal({
   // Absent setting ⇒ off, the inverse of most toggles here.
   const [localCalendarEnabled, setLocalCalendarEnabled] = useState(false)
   const [unifiedInboxEnabled, setUnifiedInboxEnabled] = useState(false)
+  const [waLogEnabled, setWaLogEnabled] = useState(false)
   // Gmail — shares the Google Calendar OAuth client id/secret above (one
   // Google Cloud client, multiple scopes) but has its own refresh token and
   // Connect button, since it's a separate OAuth grant.
@@ -363,6 +364,14 @@ export default function SettingsModal({
       .getSetting('local_calendar_backend_enabled')
       .then((value) => {
         if (!cancelled) setLocalCalendarEnabled(value === true) // absent/null/undefined ⇒ off
+      })
+      .catch(() => {})
+
+    window.openui
+      .getSetting('whatsapp_journal_enabled')
+      .then((value) => {
+        // Absent ⇒ ON, like the main process (whatsappJournalService.ts).
+        if (!cancelled) setWaLogEnabled(value !== false)
       })
       .catch(() => {})
 
@@ -628,6 +637,12 @@ export default function SettingsModal({
     void window.openui
       .setSetting('local_calendar_backend_enabled', next)
       .catch(() => setLocalCalendarEnabled(!next))
+  }
+
+  const toggleWaLog = (): void => {
+    const next = !waLogEnabled
+    setWaLogEnabled(next)
+    void window.openui.setSetting('whatsapp_journal_enabled', next).catch(() => setWaLogEnabled(!next))
   }
 
   const toggleUnifiedInbox = (): void => {
@@ -1203,6 +1218,12 @@ export default function SettingsModal({
                       desc="Read every channel in one pass for questions like “what’s my summary?”, and send one message to people across them. Anything outbound shows the exact recipients and asks first."
                     >
                       <Switch on={unifiedInboxEnabled} disabled={false} label="Unified inbox" onClick={toggleUnifiedInbox} />
+                    </Row>
+                    <Row
+                      title="WhatsApp catch-up log"
+                      desc="While Splen is open, note new WhatsApp messages from the chat list every 2 minutes, so “what did I miss?” works after hours of work. It never opens a chat or marks anything read. Kept on this computer for 7 days; turning it off deletes it."
+                    >
+                      <Switch on={waLogEnabled} disabled={false} label="WhatsApp catch-up log" onClick={toggleWaLog} />
                     </Row>
                   </Group>
                 </>
