@@ -346,6 +346,12 @@ export function analyzeChat(chat: BriefChatInput, ctx: BriefContext): BriefChat 
     reasons.push('direct chat')
   }
   if (isGroup && top && !top.kinds.includes('mention')) score -= 1
+  // In a group, words about a meeting or money on their own are usually an
+  // announcement or an ad (measured on the owner's WhatsApp: a job post with
+  // "interview" and "80 Lakhs" ranked above real chats). Only an ask, a
+  // question, urgency or a mention makes a group message the user's business.
+  const groupNeedsYou = top?.kinds.some((k) => k === 'mention' || k === 'request' || k === 'question' || k === 'urgent') ?? false
+  if (isGroup && !groupNeedsYou) score = Math.min(score, 2.5)
   const known = ctx.knownContacts?.[chat.name.toLowerCase()] ?? 0
   if (known > 0) {
     score += Math.min(2, 0.5 + known / 4)
@@ -442,6 +448,14 @@ export function renderBrief(data: BriefData, focus: BriefFocus = 'all', now = ne
   if (data.totals.chatsWithNews === 0) {
     return 'No unread WhatsApp chats right now.'
   }
+  // Two chats can share a name (measured: two "Coding Club India : Coder"
+  // groups). Say so, rather than printing two identical-looking lines.
+  const nameCount = new Map<string, number>()
+  for (const c of data.chats) nameCount.set(c.name.toLowerCase(), (nameCount.get(c.name.toLowerCase()) ?? 0) + 1)
+  const label = (c: BriefChat): string => {
+    const n = nameCount.get(c.name.toLowerCase()) ?? 1
+    return n > 1 ? `${c.name} (one of ${n} chats with this name, ${c.unread} unread)` : c.name
+  }
   out.push(
     `${data.totals.chatsWithNews} chat${data.totals.chatsWithNews === 1 ? '' : 's'} with new messages` +
       (data.totals.unreadMessages > 0 ? ` (${data.totals.unreadMessages} unread).` : '.')
@@ -457,7 +471,7 @@ export function renderBrief(data: BriefData, focus: BriefFocus = 'all', now = ne
         const t = c.top
         const wait = c.waitingSince ? `, waiting ${ago(c.waitingSince, now)}` : ''
         out.push(
-          `- ${c.name}: "${t ? clip(t.text, 160) : ''}"${t?.time ? ` [${t.time}]` : ''}` +
+          `- ${label(c)}: "${t ? clip(t.text, 160) : ''}"${t?.time ? ` [${t.time}]` : ''}` +
             ` (${c.reasons.join(', ')}${wait})`
         )
       }
@@ -486,11 +500,12 @@ export function renderBrief(data: BriefData, focus: BriefFocus = 'all', now = ne
     if (data.updates.length > 0) {
       out.push('')
       out.push('Worth a look:')
-      for (const c of data.updates) out.push(`- ${c.name} (${c.gist})`)
+      for (const c of data.updates) out.push(`- ${label(c)} (${c.gist})`)
     }
     if (data.fyi.length > 0) {
       out.push('')
       const names = data.fyi.slice(0, 6).map((c) => `${c.name}${c.unread > 0 ? ` (${c.unread})` : ''}`)
+      // (duplicates read fine here: each carries its own unread count)
       out.push(
         `Low priority: ${names.join(', ')}${data.fyi.length > 6 ? ` and ${data.fyi.length - 6} more` : ''}` +
           ' (no requests, questions or deadlines found).'
