@@ -136,6 +136,7 @@ namespace OpenUiWa3 {
     const int SELECTED = 30079, DATAGRID = 50028, EDIT = 50004;
 
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(UPoint p);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out UPoint p);
@@ -625,6 +626,9 @@ namespace OpenUiWa3 {
      * time, then the preview.
      */
     public static string Chats(IntPtr hwnd) {
+      // Measured on 2.2646 (2026-11-30): a minimised WhatsApp exposes no chat
+      // rows (0 rows, 5 to 7 s spent finding nothing). Say so at once.
+      if (IsIconic(hwnd)) return "{" + Q("status") + ":" + Q("minimised") + "}";
       Dpi();
       IUia uia = NewUia();
       IEl win = uia.ElementFromHandle(hwnd);

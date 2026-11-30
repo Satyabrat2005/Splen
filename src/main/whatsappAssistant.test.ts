@@ -104,6 +104,14 @@ describe('whatsappCatchUp', () => {
     expect(fresh.output).not.toMatch(/last read WhatsApp at/)
   })
 
+  it('says when WhatsApp had to be brought up because it was minimised or closed', async () => {
+    const r = await whatsappCatchUp(
+      { read_chats: 0 },
+      deps({ listChats: async () => ({ rows: [{ name: 'A', unread: 1, preview: 'call me' }], focused: true, exactCounts: true }) })
+    )
+    expect(r.output).toMatch(/brought to the front to read it/)
+  })
+
   it('says when the background log is off', async () => {
     const r = await whatsappCatchUp({ read_chats: 0 }, deps({ journalEnabled: () => false }))
     expect(r.output).toMatch(/Background log is off/)

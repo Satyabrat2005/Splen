@@ -1221,7 +1221,7 @@ export default function SettingsModal({
                     </Row>
                     <Row
                       title="WhatsApp catch-up log"
-                      desc="While Splen is open, note new WhatsApp messages from the chat list every 2 minutes, so “what did I miss?” works after hours of work. It never opens a chat or marks anything read. Kept on this computer for 7 days; turning it off deletes it."
+                      desc="While Splen is open, note new WhatsApp messages from the chat list every 2 minutes, so “what did I miss?” works after hours of work. It never opens a chat or marks anything read. Keep WhatsApp’s window open (behind other windows is fine): while it is minimised or closed, new messages can’t be seen. Kept on this computer for 7 days; turning it off deletes it."
                     >
                       <Switch on={waLogEnabled} disabled={false} label="WhatsApp catch-up log" onClick={toggleWaLog} />
                     </Row>
