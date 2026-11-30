@@ -7266,6 +7266,14 @@ function catchUpDeps(): CatchUpDeps {
     listChats: async () => {
       const peeked = await peekWhatsAppChatRows()
       if (peeked) return { rows: peeked, focused: false, exactCounts: true }
+      // Minimised or closed: the list is only readable with the window up.
+      // The user asked for this read, so bring WhatsApp up and read exactly.
+      if (checkAccessibility()) {
+        await focusWhatsAppForRead()
+        await delay(500)
+        const shown = await peekWhatsAppChatRows()
+        if (shown) return { rows: shown, focused: true, exactCounts: true }
+      }
       const listed = await readWhatsAppChatList()
       return {
         rows: listed.map((c) => ({ name: c.name, preview: c.preview, unread: c.unread ? 1 : 0 })),

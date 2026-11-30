@@ -216,6 +216,7 @@ export async function whatsappCatchUp(args: Record<string, unknown>, deps: Catch
       ? `Read WhatsApp's chat list (${listed.rows.length} chats) without opening them.`
       : `Read WhatsApp's chat list from a screenshot (${listed.rows.length} chats); unread counts are yes/no only.`
   )
+  if (listed.focused) how.push('WhatsApp was minimised or closed, so it was brought to the front to read it.')
   if (opened.length > 0) how.push(`Opened and read: ${opened.join(', ')}. WhatsApp now shows these as read.`)
   if (failed.length > 0) how.push(`Could not open: ${failed.join(', ')} (only their preview was used).`)
   if (reads === 0) how.push('No chats were opened (previews only), so nothing was marked read.')
@@ -230,11 +231,11 @@ export async function whatsappCatchUp(args: Record<string, unknown>, deps: Catch
     if (lastRead === null) {
       how.push(
         "The background log has not been able to read WhatsApp yet in this session: WhatsApp's window must be " +
-          'open (it can be behind other windows), not closed to the background.'
+          'open (behind other windows is fine), not minimised or closed.'
       )
     } else if (lastRead !== undefined && nowS - lastRead > 10 * 60) {
       how.push(
-        `The background log last read WhatsApp at ${hhmm(lastRead)} (its window was closed after that), so messages ` +
+        `The background log last read WhatsApp at ${hhmm(lastRead)} (its window was minimised or closed after that), so messages ` +
           'since then come only from what is unread right now.'
       )
     }
