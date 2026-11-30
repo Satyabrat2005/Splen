@@ -118,6 +118,30 @@ describe('analyzeChat', () => {
     expect(chat.waitingSince).toBe(at - 5400)
   })
 
+  it('keeps group announcements and ads out of "worth a look" (measured case)', () => {
+    const ad = analyzeChat(
+      { name: 'Coding Club India : Coder', unread: 56, preview: '~coding club india: Google SDE-III Job Software Developer Role Interview Experience Package: 80 Lakhs' },
+      ctx
+    )
+    expect(ad.isGroup).toBe(true)
+    expect(ad.tier).toBe('fyi')
+    const ask = analyzeChat({ name: 'Team', unread: 3, preview: 'Ravi: can you join the meeting at 4?' }, ctx)
+    expect(ask.tier).not.toBe('fyi')
+  })
+
+  it('marks two chats that share a name', () => {
+    const out = renderBrief(
+      buildBrief(
+        [
+          { name: 'Club', unread: 2, preview: 'Amit: can you share the notes?' },
+          { name: 'Club', unread: 5, preview: 'Ravi: can you share the deck?' }
+        ],
+        ctx
+      )
+    )
+    expect(out).toMatch(/Club \(one of 2 chats with this name, 5 unread\)/)
+  })
+
   it('boosts people the user actually messages', () => {
     const base = { name: 'Arjun', unread: 1, preview: 'what time?' }
     const plain = analyzeChat(base, ctx)
