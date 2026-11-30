@@ -124,6 +124,26 @@ export const migrations: Migration[] = [
         );
       `)
     }
+  },
+  {
+    // WhatsApp log: what the chat list showed arriving while Splen was open, so
+    // "what did I miss?" can be answered after hours of other work. Previews
+    // only (the chat list's own text), read without opening any chat, so
+    // nothing is marked read. Local only, pruned after 7 days, cleared with
+    // the other personal tables. See whatsappJournal.ts.
+    name: '005_whatsapp_journal',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS whatsapp_journal (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          chat TEXT NOT NULL,
+          text TEXT NOT NULL,
+          unread INTEGER NOT NULL DEFAULT 0,
+          seen_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_whatsapp_journal_seen ON whatsapp_journal(seen_at);
+      `)
+    }
   }
 ]
 

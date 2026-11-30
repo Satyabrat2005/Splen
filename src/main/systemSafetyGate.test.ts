@@ -74,7 +74,7 @@ const SPEC = JSON.parse(
 const OUTWARD = new Set([
   'send_email', 'send_telegram_message', 'send_slack_message', 'send_whatsapp_message',
   'broadcast_message', 'send_summary_email', 'share_drive_file', 'create_whatsapp_group',
-  'leave_whatsapp_group', 'link_contact'
+  'leave_whatsapp_group', 'link_contact', 'forward_whatsapp_message'
 ])
 
 /**

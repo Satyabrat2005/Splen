@@ -7,6 +7,7 @@ import { getDb } from '../init'
  */
 export const PERSONAL_TABLES = [
   'channel_memory',
+  'whatsapp_journal',
   'contact_identities',
   'contacts',
   'training_steps',

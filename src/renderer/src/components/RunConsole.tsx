@@ -58,9 +58,9 @@ const CHANNELS: Array<{ id: SettingsChannel; name: string }> = [
 
 /** Things to try on an empty chat — each fills the composer, never sends. */
 const SUGGESTIONS = [
-  'Summarise my unread WhatsApp chats',
-  'What did I miss in Gmail today?',
-  'Draft a reply to my last Telegram message'
+  'What did I miss on WhatsApp?',
+  'Any pending tasks from WhatsApp today?',
+  'Summarise my unread WhatsApp chats'
 ]
 
 function greeting(now = new Date()): string {
