@@ -48,6 +48,8 @@ export interface CatchUpDeps {
   readChat(name: string, maxLines: number): Promise<string[]>
   journalSince(epochSeconds: number): JournalEntry[]
   journalEnabled(): boolean
+  /** When the log last read WhatsApp (epoch s), or null if it never has this session. */
+  journalLastReadAt?(): number | null
   lastCatchUpAt(): number | null
   setLastCatchUpAt(epochSeconds: number): void
   selfNames(): string[]
@@ -223,6 +225,19 @@ export async function whatsappCatchUp(args: Record<string, unknown>, deps: Catch
         ? `Background log: ${journal.length} new message${journal.length === 1 ? '' : 's'} noted since ${hhmm(since.from)}.`
         : 'Background log: nothing noted in this window (it only runs while Splen is open).'
     )
+    const lastRead = deps.journalLastReadAt?.()
+    const nowS = Math.floor(now.getTime() / 1000)
+    if (lastRead === null) {
+      how.push(
+        "The background log has not been able to read WhatsApp yet in this session: WhatsApp's window must be " +
+          'open (it can be behind other windows), not closed to the background.'
+      )
+    } else if (lastRead !== undefined && nowS - lastRead > 10 * 60) {
+      how.push(
+        `The background log last read WhatsApp at ${hhmm(lastRead)} (its window was closed after that), so messages ` +
+          'since then come only from what is unread right now.'
+      )
+    }
   } else {
     how.push('Background log is off (Settings → Channels), so only what is unread right now is covered.')
   }

@@ -95,6 +95,15 @@ describe('whatsappCatchUp', () => {
     expect(miss.error).toMatch(/not evidence the chat is empty/)
   })
 
+  it('says when the log could not read WhatsApp (window closed to the background)', async () => {
+    const never = await whatsappCatchUp({ read_chats: 0 }, deps({ journalLastReadAt: () => null }))
+    expect(never.output).toMatch(/has not been able to read WhatsApp yet/)
+    const stale = await whatsappCatchUp({ read_chats: 0 }, deps({ journalLastReadAt: () => NOW_S - 3600 }))
+    expect(stale.output).toMatch(/last read WhatsApp at \d\d:\d\d/)
+    const fresh = await whatsappCatchUp({ read_chats: 0 }, deps({ journalLastReadAt: () => NOW_S - 60 }))
+    expect(fresh.output).not.toMatch(/last read WhatsApp at/)
+  })
+
   it('says when the background log is off', async () => {
     const r = await whatsappCatchUp({ read_chats: 0 }, deps({ journalEnabled: () => false }))
     expect(r.output).toMatch(/Background log is off/)

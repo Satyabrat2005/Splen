@@ -83,6 +83,7 @@ import { inboxToolSchemas, inboxRegistry } from './inboxSummary'
 import { broadcastToolSchemas, broadcastRegistry } from './broadcast'
 import { whatsappAssistantSchemas, whatsappCatchUp, forwardWhatsAppMessage, type CatchUpDeps } from './whatsappAssistant'
 import { JOURNAL_SETTING_KEY } from './whatsappJournal'
+import { journalLastReadAt } from './whatsappJournalState'
 import { recordReadItems, recordBroadcast } from './channelMemory'
 import { runInteractivePython, writeSandboxFile } from './sandbox'
 import {
@@ -7287,6 +7288,7 @@ function catchUpDeps(): CatchUpDeps {
         return false
       }
     },
+    journalLastReadAt,
     lastCatchUpAt: () => {
       try {
         const v = Number(database.settings.getSetting(WA_LAST_CATCHUP_KEY))

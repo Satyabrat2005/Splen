@@ -9,6 +9,7 @@
 import { database } from './database'
 import { peekWhatsAppChatRows } from './tools'
 import { WhatsAppJournal, JOURNAL_SETTING_KEY } from './whatsappJournal'
+import { markJournalRead } from './whatsappJournalState'
 
 let journal: WhatsAppJournal | null = null
 let clearedWhileOff = false
@@ -33,7 +34,11 @@ function enabled(): boolean {
 export function startWhatsAppJournal(): void {
   if (process.platform !== 'win32' || journal) return
   journal = new WhatsAppJournal({
-    peek: peekWhatsAppChatRows,
+    peek: async () => {
+      const rows = await peekWhatsAppChatRows()
+      if (rows) markJournalRead(Math.floor(Date.now() / 1000))
+      return rows
+    },
     append: (entries) => {
       database.whatsappJournal.append(entries)
     },
