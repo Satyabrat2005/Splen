@@ -12,6 +12,7 @@ import * as memory from './repositories/memoryRepo'
 import * as contacts from './repositories/contactRepo'
 import * as usage from './repositories/usageRepo'
 import * as personal from './repositories/personalDataRepo'
+import * as whatsappJournal from './repositories/whatsappJournalRepo'
 
 export function initDatabase(): void {
   initDb()
@@ -30,7 +31,8 @@ export const database = {
   memory,
   contacts,
   usage,
-  personal
+  personal,
+  whatsappJournal
 }
 
 export type { UserRow, UserData } from './repositories/userRepo'

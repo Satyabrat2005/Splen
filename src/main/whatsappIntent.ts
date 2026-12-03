@@ -182,3 +182,71 @@ export function redirectWhatsAppToolCall(call: RoutableToolCall, userText: strin
 
   return null
 }
+
+// ── catch-up questions ──────────────────────────────────────────────────────
+//
+// "what's the update on WhatsApp", "any pending task of today", "any imp
+// message I am missing". The model tends to answer these with summarize_inbox
+// (a raw dump the small model then summarises badly) or with open_app. When the
+// question is about WhatsApp, whatsapp_catch_up answers it: ranked, with tasks
+// and who is waiting. Read-only, so a redirect here can never send anything.
+
+export interface CatchUpIntent {
+  focus: 'all' | 'tasks' | 'important'
+}
+
+const CATCH_UP_TASKS =
+  /\b(pending|todo|to-?dos?|to do)\b|\btasks?\b[^.?!]{0,30}\b(today|pending|for me|aaj)\b|\bwhat (do|should) i (need|have) to do\b|\bkya karna hai\b|\bkaam (kya|baaki)\b/i
+const CATCH_UP_IMPORTANT =
+  /\b(imp|important|urgent|priority)\b[^.?!]{0,30}\b(messages?|msgs?|chats?|texts?)\b|\bmissing\b|\bwaiting (on|for) (me|my reply)\b|\bneeds? (me|my attention|my reply)\b|\bwho (is|are) waiting\b|\bhaven'?t replied\b/i
+const CATCH_UP_ALL =
+  /\b(updates?|catch me up|catch.?up|what'?s new|what is new|what did i miss|anything new|summar\w+|kya naya|naya kya|latest)\b/i
+const OTHER_CHANNEL = /\btelegram\b|\bslack\b|\bgmail\b|\be-?mails?\b|\bmail\b|(?:^|[\s(])#[a-z]/i
+const WA_NAMED = new RegExp(String.raw`\b${WA}\b|\bwa\b`, 'i')
+
+/** The catch-up question in the user's words, or null. Pure. */
+export function parseCatchUpIntent(text: string): CatchUpIntent | null {
+  const t = text.trim()
+  if (!t) return null
+  if (CATCH_UP_TASKS.test(t)) return { focus: 'tasks' }
+  if (CATCH_UP_IMPORTANT.test(t)) return { focus: 'important' }
+  if (CATCH_UP_ALL.test(t)) return { focus: 'all' }
+  return null
+}
+
+/** True when the user asked about WhatsApp and no other channel. */
+export function asksAboutWhatsAppOnly(text: string): boolean {
+  return WA_NAMED.test(text) && !OTHER_CHANNEL.test(text)
+}
+
+/**
+ * Swap a weaker read for whatsapp_catch_up when the user asked a catch-up
+ * question about WhatsApp. Returns null to keep the model's call.
+ *
+ *   • summarize_inbox on WhatsApp only (named by the user, or channels
+ *     ["whatsapp"]) → whatsapp_catch_up (a named chat becomes `chat`).
+ *   • open_app WhatsApp → whatsapp_catch_up (opening the app answers nothing).
+ */
+export function redirectCatchUpToolCall(call: RoutableToolCall, userText: string): RoutableToolCall | null {
+  const intent = parseCatchUpIntent(userText)
+  if (!intent || OTHER_CHANNEL.test(userText)) return null
+  const waNamed = WA_NAMED.test(userText)
+
+  if (call.tool === 'summarize_inbox') {
+    const channels = Array.isArray(call.args.channels) ? call.args.channels.map((c) => String(c).toLowerCase()) : []
+    const whatsappOnly = channels.length === 1 && channels[0] === 'whatsapp'
+    if (!waNamed && !whatsappOnly) return null
+    const contact = typeof call.args.contact === 'string' ? call.args.contact.trim() : ''
+    if (contact && !WA_NAMED.test(contact) && !/^(all|everything|everyone|inbox)$/i.test(contact)) {
+      return { tool: 'whatsapp_catch_up', args: { chat: contact } }
+    }
+    return { tool: 'whatsapp_catch_up', args: { focus: intent.focus } }
+  }
+
+  if (call.tool === 'open_app' && waNamed) {
+    const app = String(call.args.appName ?? call.args.name ?? '')
+    if (!new RegExp(String.raw`^\s*${WA}(?:\s+desktop)?\s*$`, 'i').test(app)) return null
+    return { tool: 'whatsapp_catch_up', args: { focus: intent.focus } }
+  }
+  return null
+}

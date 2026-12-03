@@ -136,6 +136,7 @@ namespace OpenUiWa3 {
     const int SELECTED = 30079, DATAGRID = 50028, EDIT = 50004;
 
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(UPoint p);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out UPoint p);
@@ -508,6 +509,17 @@ namespace OpenUiWa3 {
     }
 
     /** "9:05", "21:04", "9:05 PM": a message time stamp. */
+    static bool IsDayLabel(string s) {
+      string t = s.Trim().ToLowerInvariant();
+      string[] days = { "yesterday", "today", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday" };
+      foreach (string d in days) if (t == d) return true;
+      // 30/11/2026, 11/30/2026, 30-11-2026: digits and separators only.
+      if (t.Length < 6 || t.Length > 10) return false;
+      int digits = 0;
+      foreach (char c in t) { if (c >= '0' && c <= '9') digits++; else if (c != '/' && c != '-' && c != '.') return false; }
+      return digits >= 4;
+    }
+
     static bool IsClock(string s) {
       string t = s.Trim();
       if (t.EndsWith(" AM") || t.EndsWith(" PM") || t.EndsWith(" am") || t.EndsWith(" pm")) t = t.Substring(0, t.Length - 3);
@@ -614,6 +626,9 @@ namespace OpenUiWa3 {
      * time, then the preview.
      */
     public static string Chats(IntPtr hwnd) {
+      // Measured on 2.2646 (2026-11-30): a minimised WhatsApp exposes no chat
+      // rows (0 rows, 5 to 7 s spent finding nothing). Say so at once.
+      if (IsIconic(hwnd)) return "{" + Q("status") + ":" + Q("minimised") + "}";
       Dpi();
       IUia uia = NewUia();
       IEl win = uia.ElementFromHandle(hwnd);
@@ -640,14 +655,24 @@ namespace OpenUiWa3 {
           for (int i = kids.Count - 1; i >= 0; i--) stack.Push(kids[i]);
         }
         int unread = UnreadCount(r.Name);
-        string name = texts.Count > 0 ? texts[0] : r.Name;
-        var preview = new StringBuilder();
-        for (int i = 1; i < texts.Count; i++) {
-          string x = texts[i];
-          if (IsClock(x) || x.IndexOf("unread message", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+        // Measured on 2.2646 (2026-11-30): an UNREAD row starts with its
+        // "31 unread messages" label, then the name; a read row starts with
+        // the name. Group previews arrive as pieces: sender, ":", message.
+        var rest = new List<string>();
+        string name = null;
+        foreach (string x in texts) {
+          if (IsClock(x) || IsDayLabel(x) || x.IndexOf("unread message", StringComparison.OrdinalIgnoreCase) >= 0) continue;
           if (unread > 0 && x == unread.ToString()) continue;
-          if (preview.Length > 0) preview.Append(" ");
-          preview.Append(x);
+          if (name == null) { name = x; continue; }
+          rest.Add(x);
+        }
+        if (name == null) name = r.Name;
+        int colon = rest.IndexOf(":");
+        var preview = new StringBuilder();
+        if (colon > 0) preview.Append(rest[colon - 1]).Append(": ");
+        for (int i = colon > 0 ? colon + 1 : 0; i < rest.Count; i++) {
+          if (i > (colon > 0 ? colon + 1 : 0)) preview.Append(" ");
+          preview.Append(rest[i]);
         }
         if (k > 0) sb.Append(",");
         sb.Append("{" + Q("name") + ":" + Q(name) + "," + Q("unread") + ":" + unread + "," + Q("preview") + ":" + Q(preview.Length > 300 ? preview.ToString().Substring(0, 300) : preview.ToString()) + "}");

@@ -81,6 +81,10 @@ import { paperResearchToolSchemas, paperResearchRegistry } from './paperResearch
 import { contactToolSchemas, contactRegistry } from './contacts'
 import { inboxToolSchemas, inboxRegistry } from './inboxSummary'
 import { broadcastToolSchemas, broadcastRegistry } from './broadcast'
+import { whatsappAssistantSchemas, whatsappCatchUp, forwardWhatsAppMessage, type CatchUpDeps } from './whatsappAssistant'
+import { JOURNAL_SETTING_KEY } from './whatsappJournal'
+import { journalLastReadAt } from './whatsappJournalState'
+import { recordReadItems, recordBroadcast } from './channelMemory'
 import { runInteractivePython, writeSandboxFile } from './sandbox'
 import {
   isGoogleCalendarConnected,
@@ -263,6 +267,9 @@ export const STATE_CHANGING_TOOLS = new Set<string>([
   // consequential than any single send, so it gets the same treatment and is
   // ALSO in DESTRUCTIVE_TOOLS (always confirms, never runs on autopilot).
   'broadcast_message',
+  // One message to several WhatsApp chats in one approval: same boundary as
+  // broadcast_message, and ALSO in DESTRUCTIVE_TOOLS.
+  'forward_whatsapp_message',
   // Group management: creating a group adds real people to a shared chat, and
   // leaving one is visible to everyone in it — both are socially-consequential
   // and are ALSO in DESTRUCTIVE_TOOLS (always confirm, never auto-run).
@@ -484,6 +491,8 @@ export const DESTRUCTIVE_TOOLS = new Set<string>([
   // action, none of it unsendable. The blast radius is the whole point of the
   // tool and the reason it can never run without an explicit confirmation.
   'broadcast_message',
+  // Several WhatsApp chats in one action, none of it unsendable.
+  'forward_whatsapp_message',
   // Executes code — must be confirmed even under autopilot.
   'run_python'
 ])
@@ -2731,6 +2740,17 @@ async function readWhatsAppChatRows(): Promise<WaChatRow[] | null> {
   } catch {
     return null
   }
+}
+
+/**
+ * The chat list WITHOUT touching WhatsApp: no focus change, no typing, nothing
+ * opened (so nothing is marked read). For the background log and the first
+ * step of a catch-up. Names and previews are other people's words: defanged.
+ */
+export async function peekWhatsAppChatRows(): Promise<WaChatRow[] | null> {
+  const rows = await readWhatsAppChatRows()
+  if (!rows) return null
+  return rows.map((r) => ({ name: defangIncoming(r.name), unread: r.unread, preview: defangIncoming(r.preview) }))
 }
 
 export async function readWhatsAppUnreadSenders(): Promise<string[]> {
@@ -7210,6 +7230,98 @@ async function run_python(args: Record<string, unknown>): Promise<ToolResult> {
 }
 
 /** JSON schemas the agent injects into the system prompt so the LLM can call. */
+
+const WA_LAST_CATCHUP_KEY = 'whatsapp_last_catchup_at'
+
+/** The user's own names, for @mentions in groups: the account's display name and its first word. */
+function whatsappSelfNames(): string[] {
+  try {
+    const id = database.settings.getSetting('auth.active_user_id')
+    const name = typeof id === 'string' ? database.users.getUserById(id)?.display_name : null
+    if (!name) return []
+    const first = name.trim().split(/\s+/)[0]
+    return [...new Set([name.trim(), first].filter((n) => n.length >= 3))]
+  } catch {
+    return []
+  }
+}
+
+/** Chats the user has sent to from Splen, and how often (from memory). */
+function whatsappKnownContacts(): Record<string, number> {
+  const out: Record<string, number> = {}
+  try {
+    for (const row of database.memory.listMemories(500)) {
+      if (row.channel !== 'whatsapp' || row.direction !== 'sent') continue
+      const key = row.subject_label.toLowerCase()
+      out[key] = (out[key] ?? 0) + 1
+    }
+  } catch {
+    /* memory is a ranking hint, never required */
+  }
+  return out
+}
+
+function catchUpDeps(): CatchUpDeps {
+  return {
+    listChats: async () => {
+      const peeked = await peekWhatsAppChatRows()
+      if (peeked) return { rows: peeked, focused: false, exactCounts: true }
+      // Minimised or closed: the list is only readable with the window up.
+      // The user asked for this read, so bring WhatsApp up and read exactly.
+      if (checkAccessibility()) {
+        await focusWhatsAppForRead()
+        await delay(500)
+        const shown = await peekWhatsAppChatRows()
+        if (shown) return { rows: shown, focused: true, exactCounts: true }
+      }
+      const listed = await readWhatsAppChatList()
+      return {
+        rows: listed.map((c) => ({ name: c.name, preview: c.preview, unread: c.unread ? 1 : 0 })),
+        focused: true,
+        exactCounts: false
+      }
+    },
+    readChat: (name, maxLines) => readWhatsAppConversation(name, maxLines),
+    journalSince: (from) => {
+      try {
+        return database.whatsappJournal.since(from)
+      } catch {
+        return []
+      }
+    },
+    journalEnabled: () => {
+      try {
+        return IS_WIN && database.settings.getSetting(JOURNAL_SETTING_KEY) !== false
+      } catch {
+        return false
+      }
+    },
+    journalLastReadAt,
+    lastCatchUpAt: () => {
+      try {
+        const v = Number(database.settings.getSetting(WA_LAST_CATCHUP_KEY))
+        return Number.isFinite(v) && v > 0 ? v : null
+      } catch {
+        return null
+      }
+    },
+    setLastCatchUpAt: (at) => {
+      try {
+        database.settings.setSetting(WA_LAST_CATCHUP_KEY, at)
+      } catch {
+        /* best-effort */
+      }
+    },
+    selfNames: whatsappSelfNames,
+    knownContacts: whatsappKnownContacts,
+    recordRead: (items) => {
+      recordReadItems(items.map((i) => ({ channel: 'whatsapp', from: i.from, source: i.from, preview: i.preview })))
+    },
+    wrapUntrusted: wrapUntrustedMessages,
+    now: () => new Date()
+  }
+}
+
 export const toolSchemas: ToolSchema[] = [
   ...githubToolSchemas,
   ...figmaToolSchemas,
@@ -7233,6 +7345,7 @@ export const toolSchemas: ToolSchema[] = [
   ...contactToolSchemas,
   ...inboxToolSchemas,
   ...broadcastToolSchemas,
+  ...whatsappAssistantSchemas,
   {
     name: 'run_python',
     description:
@@ -8356,7 +8469,21 @@ const registry: Record<string, Executor> = {
   }),
   // Same reason as inboxRegistry: the WhatsApp half is screen automation
   // defined in this file, so the cross-channel send is built here with it.
-  ...broadcastRegistry(send_whatsapp_message)
+  ...broadcastRegistry(send_whatsapp_message),
+  whatsapp_catch_up: (args) => whatsappCatchUp(args, catchUpDeps()),
+  forward_whatsapp_message: (args) =>
+    forwardWhatsAppMessage(args, send_whatsapp_message, (message, outcomes) => {
+      recordBroadcast(
+        message,
+        outcomes.map((o) => ({
+          channel: 'whatsapp' as const,
+          destination: o.chat,
+          contact: o.chat,
+          status: o.status === 'sent' ? ('sent' as const) : ('failed' as const),
+          detail: o.detail
+        }))
+      )
+    })
 }
 
 /**
@@ -8516,6 +8643,15 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       const msg = String(args.message ?? args.text ?? '')
       const preview = msg.length > 60 ? `${msg.slice(0, 60)}…` : msg
       return `Send WhatsApp message to ${to}: "${preview}"`
+    }
+    case 'forward_whatsapp_message': {
+      // One approval covers every chat, so the card names every chat and shows
+      // the whole text (not a preview): this is the user's only check.
+      const raw = args.to
+      const list = Array.isArray(raw) ? raw.map((v) => String(v)) : String(raw ?? '').split(/\s*,\s*/)
+      const chats = list.map((c) => c.trim()).filter(Boolean)
+      const msg = String(args.message ?? '')
+      return `Send this WhatsApp message to ${chats.length} chat${chats.length === 1 ? '' : 's'} (${chats.join(', ')}): "${msg}"`
     }
     case 'create_whatsapp_group': {
       const gname = String(args.name ?? args.group_name ?? '')

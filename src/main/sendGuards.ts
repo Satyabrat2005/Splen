@@ -31,6 +31,7 @@ export const RECIPIENT_KEYS: Readonly<Record<string, readonly string[]>> = {
   send_slack_message: ['channel'],
   send_whatsapp_message: ['contact'],
   broadcast_message: ['to'],
+  forward_whatsapp_message: ['to'],
   send_summary_email: ['recipient'],
   share_drive_file: ['email'],
   create_whatsapp_group: ['members'],
@@ -44,6 +45,7 @@ export const SENDING_TOOLS: ReadonlySet<string> = new Set([
   'send_slack_message',
   'send_whatsapp_message',
   'broadcast_message',
+  'forward_whatsapp_message',
   'send_summary_email',
   'share_drive_file',
   'create_whatsapp_group'
@@ -60,6 +62,7 @@ const PRIMARY_KEY: Readonly<Record<string, string>> = {
   send_slack_message: 'channel',
   send_whatsapp_message: 'contact',
   broadcast_message: 'to',
+  forward_whatsapp_message: 'to',
   send_summary_email: 'recipient',
   share_drive_file: 'email',
   create_whatsapp_group: 'members'

@@ -25,6 +25,7 @@ import { connectGoogleDrive, isGoogleDriveConnected } from './googleDrive'
 import { connectMcpServer, disconnectAll, type McpServerConfig } from './mcp-client'
 import { initDatabase, database } from './database'
 import { registerWhatsAppAutoReplyIpc, initWhatsAppWatcher } from './whatsappWatcherService'
+import { startWhatsAppJournal, stopWhatsAppJournal } from './whatsappJournalService'
 import { registerDeepLinkProtocol, setupDeepLinkHandlers } from './auth/deeplink'
 import { openAuthWindow, isAuthWebContents } from './auth/authWindow'
 import { onAccountSwitch, logout, getCurrentUser, getUserTier, startTokenRefreshLoop, stopTokenRefreshLoop, accountSessionState } from './auth/sessionManager'
@@ -638,6 +639,9 @@ app.whenReady().then(async () => {
   // WhatsApp allowlisted auto-reply: get/set config, kill switch, status, and
   // the background watcher that resumes only if the user left it enabled.
   registerWhatsAppAutoReplyIpc(() => win)
+  // The WhatsApp log behind "what did I miss?": reads the chat list every few
+  // minutes without focusing WhatsApp or opening a chat. Switch in Settings.
+  startWhatsAppJournal()
   // A different account signed in: its stored data was already cleared
   // (auth/personalData.ts); also drop the last person's chat held in memory and
   // stop an auto-reply loop still running on their allowlist.
@@ -922,4 +926,5 @@ app.on('before-quit', () => {
 app.on('will-quit', () => {
   stopTokenRefreshLoop()
   stopPromptRefiner()
+  stopWhatsAppJournal()
 })
